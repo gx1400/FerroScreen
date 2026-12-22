@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Minimal CI for the bootstrap (#6, part of #7). B3 adds coverage, cargo-deny,
-# shellcheck, bats, gitleaks and the cross builds; each new job goes into
-# ci-ok's `needs` list so ci-ok stays the one required check.
+# Full CI (#7): Rust gates with a coverage floor, cargo-deny, shell lint and
+# tests, a secret scan and release cross builds. Every job is listed in
+# ci-ok's `needs`, so ci-ok stays the one required check on main.
 name: CI
 
 on:
@@ -9,6 +9,8 @@ on:
   merge_group:
   push:
     branches: [main]
+  schedule:
+    - cron: "23 3 * * 1" # weekly, so cargo-deny sees new advisories without pushes
   workflow_dispatch:
 
 permissions:
@@ -24,25 +26,160 @@ env:
 
 jobs:
   rust:
-    name: Rust (fmt, clippy, test)
+    name: Rust (fmt, clippy, test, coverage)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          # Coverage only; kept out of rust-toolchain.toml so local builds don't need it.
+          rustup component add llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Prebuilt binary from the tool's GitHub release, checksum-verified by the action.
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-llvm-cov@0.9.4
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      # Runs the whole test suite with coverage. Same line floor as FerroSpot.
+      - name: cargo test with coverage
+        run: >-
+          cargo llvm-cov --workspace --locked
+          --lcov --output-path lcov.info
+          --fail-under-lines 90
+      - name: Coverage summary
+        if: always()
+        run: cargo llvm-cov report --summary-only || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: rust-lcov
+          path: lcov.info
+          if-no-files-found: error
+          retention-days: 14
+
+  cargo-deny:
+    name: Rust supply chain (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories bans licenses sources
+
+  shell:
+    name: Shell (shellcheck, bats)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # install/ (#17) and session/ (#14) don't exist yet: both steps pass
+      # with a notice until they do, then check every script in them.
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          files=$(find install session -type f \( -name '*.sh' -o -name '*.bash' \) 2>/dev/null | sort)
+          if [ -z "$files" ]; then
+            echo "::notice::no shell scripts under install/ or session/ yet"
+            exit 0
+          fi
+          printf '%s\n' "$files" | tr '\n' '\0' | xargs -0 shellcheck
+      - name: bats
+        run: |
+          tests=$(find install session -type f -name '*.bats' 2>/dev/null | sort)
+          if [ -z "$tests" ]; then
+            echo "::notice::no bats tests under install/ or session/ yet"
+            exit 0
+          fi
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends bats
+          bats --version
+          printf '%s\n' "$tests" | tr '\n' '\0' | xargs -0 bats
+
+  gitleaks:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: gitleaks
+        run: >-
+          docker run --rm -v "$PWD:/repo:ro" -w /repo
+          ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          git --redact --verbose .
+
+  cross:
+    name: Release build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            packages: ""
+            qemu: ""
+          - target: aarch64-unknown-linux-gnu
+            packages: gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+            qemu: qemu-aarch64 -L /usr/aarch64-linux-gnu
+          - target: armv7-unknown-linux-gnueabihf
+            packages: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user
+            qemu: qemu-arm -L /usr/arm-linux-gnueabihf
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cross linker and qemu
+        if: matrix.packages != ''
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: |
+          sudo apt-get update -q
+          # shellcheck disable=SC2086 # PACKAGES is a word list on purpose
+          sudo apt-get install -y -q --no-install-recommends $PACKAGES
+      - name: Install toolchain and target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add "$TARGET"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - name: cargo build --release
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --workspace --release --locked --target "$TARGET"
+      # Runs the built binary (under qemu for the ARM targets) so a broken
+      # link or wrong ABI fails here, not on the hotspot.
+      - name: Smoke test the binary
+        env:
+          TARGET: ${{ matrix.target }}
+          QEMU: ${{ matrix.qemu }}
+        run: |
+          bin="target/$TARGET/release/ferroscreend"
+          file "$bin"
+          # shellcheck disable=SC2086 # QEMU is a command with arguments
+          out=$($QEMU "$bin" --version)
+          echo "$out"
+          case "$out" in ferroscreend\ *) ;; *) exit 1 ;; esac
 
   ci-ok:
     name: ci-ok
     # The single required status check for the main ruleset. Any job that
     # failed, was cancelled or was skipped fails it.
     if: always()
-    needs: [rust]
+    needs: [rust, cargo-deny, shell, gitleaks, cross]
     runs-on: ubuntu-latest
     steps:
       - name: All jobs passed
