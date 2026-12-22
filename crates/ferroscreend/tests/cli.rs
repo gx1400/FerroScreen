@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Runs the built `ferroscreend` binary: command line, `--check-config`, and
-//! the rule that no output ever holds the key (FS-NFR-9).
+//! Runs the built `ferroscreend` binary: command line, `--check-config`, the
+//! daemon itself, and the rule that no output ever holds the key (FS-NFR-9).
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const TEST_KEY: &str = "fsk_cli_test_key_5d1c9a7e0b3f";
 
@@ -142,4 +144,100 @@ fn check_config_fails_on_errors() {
     ]);
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stdout).contains("error: cannot read /nonexistent/ferroscreen.toml"));
+}
+
+#[test]
+fn daemon_refuses_a_non_loopback_listen_address() {
+    let (_d, cfg) = setup("listen = \"0.0.0.0:7391\"\n");
+    let out = run(&["--config", &cfg]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("ERROR") && stderr.contains("line 3: refusing `listen` = 0.0.0.0:7391"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn daemon_serves_on_loopback_stops_on_sigterm_and_never_logs_the_key() {
+    let (_d, cfg) = setup("listen = \"127.0.0.1:0\"\nscreen_name = \"Shack\"\n");
+    let mut child = bin()
+        .args(["--config", &cfg])
+        .env("FERROSCREEN_LOG", "trace")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut stderr = BufReader::new(child.stderr.take().unwrap_or_else(|| panic!("no stderr")));
+    let mut log = String::new();
+    let addr = loop {
+        let mut line = String::new();
+        let n = stderr.read_line(&mut line).unwrap_or(0);
+        assert!(n > 0, "exited before listening: {log}");
+        log.push_str(&line);
+        if let Some(a) = line.trim_end().split("listening addr=").nth(1) {
+            break a.to_owned();
+        }
+    };
+    assert!(
+        log.contains("key_source=\"file ") && log.contains("key=ok"),
+        "{log}"
+    );
+
+    let mut s = TcpStream::connect(&addr).unwrap_or_else(|e| panic!("{e}"));
+    let req = format!(
+        "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TEST_KEY}\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut resp = String::new();
+    s.read_to_string(&mut resp)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+
+    let kill = Command::new("sh")
+        .args(["-c", &format!("kill -TERM {}", child.id())])
+        .status()
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(kill.success());
+    stderr
+        .read_to_string(&mut log)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    assert!(out.status.success(), "{}: {log}", out.status);
+    assert!(log.contains("stopped"), "{log}");
+    let all = format!("{log}{}", text(&out.stdout));
+    assert!(
+        !all.contains(TEST_KEY),
+        "the key leaked into the output: {all}"
+    );
+    assert!(
+        !all.contains("Authorization") && !all.contains("Bearer"),
+        "{all}"
+    );
+}
+
+#[test]
+fn systemd_unit_restarts_and_is_sandboxed() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../session/systemd/ferroscreend.service");
+    let unit = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let lines: Vec<&str> = unit.lines().map(str::trim).collect();
+    for want in [
+        "Restart=always",
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "ReadWritePaths=/var/lib/ferroscreen -/sys/class/backlight",
+    ] {
+        assert!(
+            lines.contains(&want),
+            "{want} missing from {}",
+            path.display()
+        );
+    }
+    let rw: Vec<&&str> = lines
+        .iter()
+        .filter(|l| l.starts_with("ReadWritePaths="))
+        .collect();
+    assert_eq!(rw.len(), 1, "only one ReadWritePaths line: {rw:?}");
 }

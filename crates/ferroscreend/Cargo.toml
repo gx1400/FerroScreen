@@ -8,10 +8,15 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "signal"] }
 toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1.54.2", features = ["io-util", "sync"] }
 
 [lints]
 workspace = true

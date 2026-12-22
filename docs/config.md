@@ -17,9 +17,9 @@ The display, idle, night and PIN sections come with later issues.
 
 ## Rules
 
-`--check-config` exits 1 when one of these rules is broken. A TOML syntax error stops at the first one. Otherwise every
-unknown key, secret-looking key and bad value is reported together, each with its line in the file. No message
-repeats a value from the file.
+`ferroscreend` refuses to start, and `--check-config` exits 1, when one of these rules is broken. A TOML syntax error
+stops at the first one. Otherwise every unknown key, secret-looking key and bad value is reported together, each with
+its line in the file. No message repeats a value from the file.
 
 - **Unknown keys are errors.** This catches typos.
 - **`listen` must be a loopback IP address and port** (`127.0.0.0/8` or `[::1]`), FS-NFR-16. `0.0.0.0`, a LAN address
@@ -60,3 +60,9 @@ ok
 
 The key state is `ok`, `missing` (not paired), `insecure: mode <mode>, must be 0600`, `unreadable: <reason>` or
 `malformed`. The last three are errors. The exit code is 0 when the config is usable and 1 otherwise.
+
+## Logs
+
+Logs go to stderr, so journald collects them under systemd. Each line has `key=value` fields. Set the level with
+`FERROSCREEN_LOG`, for example `FERROSCREEN_LOG=debug`; the default is `info`. Logs never contain request headers, the
+key or the PIN (FS-NFR-9).

@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `ferroscreend` command line: check the config. Running the daemon itself
-//! comes with part 3 of #9.
+//! `ferroscreend` command line: run the daemon, or check the config.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ferroscreend::config;
 
-const USAGE: &str = "usage: ferroscreend [--config <path>] --check-config | --version";
+const USAGE: &str = "usage: ferroscreend [--config <path>] [--check-config] | --version";
 
 /// The line printed by `--version`, e.g. `ferroscreend 0.1.0`.
 fn version_line() -> String {
@@ -63,13 +62,36 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        Ok(Command::Run(_)) => {
-            eprintln!("ferroscreend: the daemon isn't built yet (#9 part 3)\n{USAGE}");
-            ExitCode::from(2)
-        }
+        Ok(Command::Run(path)) => run(&path, credentials.as_deref()),
         Err(e) => {
             eprintln!("ferroscreend: {e}\n{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+fn run(path: &Path, credentials: Option<&Path>) -> ExitCode {
+    ferroscreend::init_logging();
+    let config = match config::load(path) {
+        Ok(c) => c,
+        Err(errors) => {
+            for e in errors {
+                let msg = format!("config error in {}: {e}", path.display());
+                tracing::error!("{msg}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .and_then(|rt| rt.block_on(ferroscreend::run(config, credentials)));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let msg = format!("stopped on error: {e}");
+            tracing::error!("{msg}");
+            ExitCode::FAILURE
         }
     }
 }
