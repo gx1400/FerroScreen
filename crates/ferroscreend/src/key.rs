@@ -120,8 +120,10 @@ mod tests {
         tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// Writes `body` to `path` with the given mode.
+    /// Writes `body` to `path` with the given mode. The old file goes first,
+    /// since a 0400 one can't be rewritten by a non-root user (CI).
     fn write_mode(path: &Path, body: &str, mode: u32) {
+        let _ = std::fs::remove_file(path);
         std::fs::write(path, body).unwrap_or_else(|e| panic!("{e}"));
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
             .unwrap_or_else(|e| panic!("{e}"));
