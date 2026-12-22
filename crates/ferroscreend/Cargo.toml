@@ -1,11 +1,17 @@
 [package]
 name = "ferroscreend"
-description = "FerroScreen daemon: drives the hotspot's local display (stub for now)"
+description = "FerroScreen daemon: the loopback helper between the screen's browser and FerroSpot"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+toml = "1.2.3"
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true
