@@ -4,6 +4,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -27,11 +28,24 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-/// A config dir with the test key in `key_file`; `extra` is appended.
+fn chmod(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Neither stdout nor stderr holds the test key.
+fn assert_no_key(out: &Output) {
+    let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(!all.contains(TEST_KEY), "{all}");
+}
+
+/// A config dir with the test key (mode 0600) in `key_file`; `extra` is
+/// appended.
 fn setup(extra: &str) -> (tempfile::TempDir, String) {
     let d = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let key = d.path().join("key");
     std::fs::write(&key, format!("{TEST_KEY}\n")).unwrap_or_else(|e| panic!("{e}"));
+    chmod(&key, 0o600);
     let cfg = d.path().join("ferroscreen.toml");
     let body = format!(
         "upstream = \"http://127.0.0.1:8080\"\nkey_file = \"{}\"\n{extra}",
@@ -85,7 +99,68 @@ fn check_config_names_the_source_but_never_the_key() {
         .output()
         .unwrap_or_else(|e| panic!("{e}"));
     assert!(text(&out.stdout).contains("key: systemd credential screen-key (ok)\n"));
-    assert!(!text(&out.stdout).contains(TEST_KEY));
+    assert_no_key(&out);
+}
+
+#[test]
+fn help_prints_the_usage() {
+    for flag in ["--help", "-h"] {
+        let out = run(&[flag]);
+        assert!(out.status.success(), "{flag} exited with {}", out.status);
+        assert!(
+            text(&out.stdout).starts_with("usage: ferroscreend"),
+            "{flag}"
+        );
+    }
+}
+
+#[test]
+fn a_key_pasted_into_key_file_is_not_echoed() {
+    let d = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cfg = d.path().join("ferroscreen.toml");
+    let body = format!("upstream = \"http://127.0.0.1:8080\"\nkey_file = \"{TEST_KEY}\"\n");
+    std::fs::write(&cfg, body).unwrap_or_else(|e| panic!("{e}"));
+    let out = run(&["--check-config", "--config", &cfg.display().to_string()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stdout).contains("error: line 2: `key_file`"));
+    assert_no_key(&out);
+}
+
+#[test]
+fn a_key_file_readable_by_others_is_an_error() {
+    let (d, cfg) = setup("");
+    let key = d.path().join("key");
+    for (mode, shown) in [(0o644, "0644"), (0o666, "0666")] {
+        chmod(&key, mode);
+        let out = run(&["--check-config", "--config", &cfg]);
+        assert_eq!(out.status.code(), Some(1), "{shown}");
+        let want = format!("/key (insecure: mode {shown}, must be 0600)\n");
+        assert!(text(&out.stdout).contains(&want), "{}", text(&out.stdout));
+        assert_no_key(&out);
+    }
+    chmod(&key, 0o600);
+    assert!(run(&["--check-config", "--config", &cfg]).status.success());
+}
+
+#[test]
+fn an_empty_or_relative_credentials_dir_is_ignored() {
+    // A `screen-key` in the working directory is not a systemd credential.
+    let (d, cfg) = setup("");
+    std::fs::write(d.path().join("screen-key"), "fsk_planted").unwrap_or_else(|e| panic!("{e}"));
+    for creds in ["", "."] {
+        let out = bin()
+            .args(["--check-config", "--config", &cfg])
+            .current_dir(d.path())
+            .env("CREDENTIALS_DIRECTORY", creds)
+            .output()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let stdout = text(&out.stdout);
+        assert!(out.status.success(), "{creds:?}: {stdout}");
+        assert!(
+            stdout.contains("key: file /") && stdout.contains("/key (ok)\n"),
+            "{stdout}"
+        );
+    }
 }
 
 #[test]
@@ -98,6 +173,8 @@ fn check_config_fails_on_errors() {
         "{}",
         text(&out.stdout)
     );
+    let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(!all.contains("pasted"), "{all}");
     let out = run(&[
         "--check-config",
         "--config",
