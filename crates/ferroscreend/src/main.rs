@@ -16,6 +16,7 @@ fn version_line() -> String {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
+    Help,
     Version,
     Check(PathBuf),
     Run(PathBuf),
@@ -27,6 +28,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--help" | "-h" => return Ok(Command::Help),
             "--version" | "-V" if args.len() == 1 => return Ok(Command::Version),
             "--check-config" => check = true,
             "--config" => path = it.next().ok_or("--config needs a path")?.into(),
@@ -44,6 +46,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let credentials = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
     match parse_args(&args) {
+        Ok(Command::Help) => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
         Ok(Command::Version) => {
             println!("{}", version_line());
             ExitCode::SUCCESS
@@ -89,6 +95,10 @@ mod tests {
         let default = PathBuf::from(config::DEFAULT_PATH);
         assert_eq!(parse_args(&[]), Ok(Command::Run(default.clone())));
         assert_eq!(parse_args(&args(&["-V"])), Ok(Command::Version));
+        assert_eq!(
+            parse_args(&args(&["--check-config", "-h"])),
+            Ok(Command::Help)
+        );
         assert_eq!(
             parse_args(&args(&["--check-config"])),
             Ok(Command::Check(default))

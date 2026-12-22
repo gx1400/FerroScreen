@@ -41,6 +41,11 @@ The key comes from one of two places:
 No key means the screen isn't paired yet. That's normal: the screen then shows only the anonymous view. The key value is
 never logged or printed.
 
+`key_file` must be a regular file that only its owner can read: mode 0600 (`chmod 600 <file>`), FS-NFR-10. Any group
+or other permission makes `--check-config` report it as `insecure` and the key unusable. The systemd credential isn't
+held to this, since systemd writes it read-only for the service. An empty or relative `$CREDENTIALS_DIRECTORY` is
+ignored.
+
 ## Checking the config
 
 ```console
@@ -53,5 +58,5 @@ key: file /var/lib/ferroscreen/key (missing)
 ok
 ```
 
-The key state is `ok`, `missing` (not paired), `unreadable: <reason>` or `malformed`. The last two are errors. The exit
-code is 0 when the config is usable and 1 otherwise.
+The key state is `ok`, `missing` (not paired), `insecure: mode <mode>, must be 0600`, `unreadable: <reason>` or
+`malformed`. The last three are errors. The exit code is 0 when the config is usable and 1 otherwise.
