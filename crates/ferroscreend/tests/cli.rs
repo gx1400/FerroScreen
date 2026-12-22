@@ -24,6 +24,16 @@ fn version_flag_prints_name_and_version() {
 }
 
 #[test]
+fn no_arguments_prints_the_version_line() {
+    let out = run(&[]);
+    assert!(out.status.success(), "exited with {}", out.status);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("ferroscreend {}\n", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn unknown_argument_is_a_usage_error() {
     let out = run(&["--bogus"]);
     assert_eq!(out.status.code(), Some(2));

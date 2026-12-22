@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Weekly dependency updates (#7), with a 7-day cooldown so a fresh release
+# has time to be yanked before it reaches a PR. Same layout as FerroSpot.
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    # PR titles become "build(deps): ...", which passes pr-title.
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      rust-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    # PR titles become "ci(deps): ...".
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      actions:
+        patterns: ["*"]
