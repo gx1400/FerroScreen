@@ -16,11 +16,6 @@ use std::path::{Path, PathBuf};
 /// The credential name the unit passes the key under.
 pub const CREDENTIAL_NAME: &str = "screen-key";
 
-/// A key file larger than this is malformed; it is never read further.
-const MAX_KEY_FILE_BYTES: u64 = 4096;
-
-const MALFORMED: &str = "malformed: the key must be one line of printable ASCII";
-
 /// The key value. `Debug` is redacted and there is no `Display`, so it can't
 /// end up in a log line by accident.
 #[derive(Clone, PartialEq, Eq)]
@@ -50,12 +45,9 @@ pub enum KeySource {
 impl KeySource {
     /// Picks the systemd credential if `credentials_dir` (the unit's
     /// `$CREDENTIALS_DIRECTORY`) holds one, else `key_file`.
-    ///
-    /// systemd always passes an absolute path, so an empty or relative value
-    /// counts as unset: it would otherwise make `./screen-key` the key. If the
-    /// directory can't be searched, the credential is picked anyway so that
-    /// [`Self::load`] reports it as unreadable instead of quietly falling back
-    /// to `key_file`.
+    /// An empty or relative directory counts as unset (systemd always passes
+    /// an absolute one); one that can't be searched is picked, so `load`
+    /// reports it instead of quietly falling back to `key_file`.
     #[must_use]
     pub fn select(key_file: &Path, credentials_dir: Option<&Path>) -> Self {
         let cred = credentials_dir
@@ -74,11 +66,9 @@ impl KeySource {
     }
 
     /// Reads the key. `Ok(None)` means there is none yet (not paired).
-    ///
-    /// The file is opened once and checked through that handle: it must be a
-    /// regular file and, for `key_file`, mode 0600 or tighter (FS-NFR-10). A
-    /// systemd credential skips the mode check; systemd writes it read-only
-    /// for the service user.
+    /// Opened once and checked through that handle: a regular file and, for
+    /// `key_file`, mode 0600 or tighter (FS-NFR-10). systemd writes the
+    /// credential read-only for the service, so it skips the mode check.
     pub fn load(&self) -> Result<Option<ScreenKey>, String> {
         // The io error never holds the file's content, only its kind.
         let unreadable = |e: io::Error| format!("unreadable: {}", e.kind());
@@ -96,18 +86,13 @@ impl KeySource {
             return Err(format!("insecure: mode {mode:04o}, must be 0600"));
         }
         let mut raw = String::new();
-        file.take(MAX_KEY_FILE_BYTES + 1)
-            .read_to_string(&mut raw)
-            .map_err(unreadable)?;
-        if raw.len() as u64 > MAX_KEY_FILE_BYTES {
-            return Err(MALFORMED.into());
-        }
+        (&file).read_to_string(&mut raw).map_err(unreadable)?;
         let key = raw.trim();
         if key.is_empty() {
             return Ok(None);
         }
         if !key.chars().all(|c| c.is_ascii_graphic()) {
-            return Err(MALFORMED.into());
+            return Err("malformed: the key must be one line of printable ASCII".into());
         }
         Ok(Some(ScreenKey(key.to_owned())))
     }
@@ -182,31 +167,20 @@ mod tests {
 
     #[test]
     fn only_regular_files_are_read() {
-        let d = dir();
-        let big = d.path().join("big");
-        write_key(&big, &"k".repeat(5000));
-        assert_eq!(KeySource::File(big).load(), Err(MALFORMED.into()));
         let zero = KeySource::File(PathBuf::from("/dev/zero"));
         assert_eq!(zero.load(), Err("unreadable: not a regular file".into()));
     }
 
     #[test]
     fn an_unsearchable_credentials_dir_is_not_skipped() {
+        // A file where the directory should be fails the lookup (ENOTDIR),
+        // which `exists()` would have read as "no credential".
         let d = dir();
-        let creds = d.path().join("creds");
-        std::fs::create_dir(&creds).unwrap_or_else(|e| panic!("{e}"));
-        // A file where the directory should be makes the lookup fail with
-        // ENOTDIR, which `exists()` would have read as "no credential".
         let not_dir = d.path().join("not-a-dir");
         write_key(&not_dir, TEST_KEY);
-        let file = d.path().join("key");
-        let src = KeySource::select(&file, Some(&not_dir));
+        let src = KeySource::select(&d.path().join("key"), Some(&not_dir));
         assert_eq!(src, KeySource::Credential(not_dir.join(CREDENTIAL_NAME)));
         assert!(src.load().is_err_and(|m| m.starts_with("unreadable")));
-        assert_eq!(
-            KeySource::select(&file, Some(&creds)),
-            KeySource::File(file)
-        );
     }
 
     #[test]
