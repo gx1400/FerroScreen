@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# ferroscreend as a user unit of the kiosk user (#9). Install to
+# ~/.config/systemd/user/ (or /etc/systemd/user/) and enable with
+# `systemctl --user enable --now ferroscreend`.
+#
+# The sandboxing below needs unprivileged user namespaces in a user unit
+# (on by default on Debian/Pi OS Trixie).
+
+[Unit]
+Description=FerroScreen helper (loopback proxy to FerroSpot)
+Documentation=https://github.com/gx1400/FerroScreen
+After=network-online.target
+
+[Service]
+Type=exec
+ExecStartPre=/usr/bin/ferroscreend --check-config --config /etc/ferroscreen/ferroscreen.toml
+ExecStart=/usr/bin/ferroscreend --config /etc/ferroscreen/ferroscreen.toml
+Restart=always
+RestartSec=2
+
+# The key stays in /var/lib/ferroscreen/key (written at pairing, #24). To pass
+# it as a systemd credential instead, add
+#   LoadCredential=screen-key:/path/to/key
+# in a drop-in; ferroscreend then prefers the credential. The source file must
+# exist, or the unit won't start.
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Only the state dir (key, pairing state) and the backlight files are writable.
+# The installer (#17) creates /var/lib/ferroscreen for the kiosk user.
+ReadWritePaths=/var/lib/ferroscreen -/sys/class/backlight
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=default.target
