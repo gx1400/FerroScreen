@@ -1,0 +1,11 @@
+# Rust / Cargo
+/target
+
+# Node
+node_modules/
+dist/
+
+# Logs, editor files and local secrets
+*.log
+*.swp
+.env*
