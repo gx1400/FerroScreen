@@ -9,7 +9,6 @@ repository.workspace = true
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
-serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "signal"] }
 toml = "1.2.3"
 tracing = "0.1.45"
