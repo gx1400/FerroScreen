@@ -134,14 +134,18 @@ mod tests {
 
     #[test]
     fn a_relative_or_empty_credentials_dir_counts_as_unset() {
-        // A `screen-key` in the working directory must never become the key.
-        let file = dir().path().join("key");
-        for d in ["", ".", "creds"] {
-            assert_eq!(
-                KeySource::select(&file, Some(Path::new(d))),
-                KeySource::File(file.clone()),
-                "{d:?}"
-            );
+        // A `screen-key` found relative to the working directory must never
+        // become the key: `rel` reaches a real one through `../..`.
+        let d = dir();
+        write_key(&d.path().join(CREDENTIAL_NAME), TEST_KEY);
+        let cwd = std::env::current_dir().unwrap_or_else(|e| panic!("{e}"));
+        let up = "../".repeat(cwd.components().count() - 1);
+        let rel = Path::new(&up).join(d.path().strip_prefix("/").unwrap_or(d.path()));
+        assert!(rel.join(CREDENTIAL_NAME).exists() && rel.is_relative());
+        let file = d.path().join("key");
+        for c in [Path::new(""), Path::new("."), &rel] {
+            let src = KeySource::select(&file, Some(c));
+            assert_eq!(src, KeySource::File(file.clone()), "{c:?}");
         }
     }
 
