@@ -1,6 +1,6 @@
 # ferroscreend configuration
 
-`ferroscreend` reads `/etc/ferroscreen/ferroscreen.toml`.
+`ferroscreend` reads `/etc/ferroscreen/ferroscreen.toml`. Use `--config <path>` to read a different file.
 
 ```toml
 # FerroSpot (or hub) base URL, http or https. Required.
@@ -17,7 +17,7 @@ The display, idle, night and PIN sections come with later issues.
 
 ## Rules
 
-The config is refused when one of these rules is broken. Each error names its line in the file, and every error in
+`--check-config` exits 1 when one of these rules is broken. Each error names its line in the file, and every error in
 the file is reported, not just the first one.
 
 - **Unknown keys are errors.** This catches typos.
@@ -27,3 +27,28 @@ the file is reported, not just the first one.
 - **The key never goes in this file.** A key that looks like a secret (`key`, `*_key`, `*token*`, `*secret*`,
   `*password*`) is refused, and so is a user or password in `upstream`.
 - `upstream` has no query or fragment. `key_file` is an absolute path. `screen_name` is 1 to 64 printable characters.
+
+## The screen key
+
+The key comes from one of two places:
+
+1. the systemd credential `screen-key`, when the unit passes one (`LoadCredential=screen-key:<file>`);
+2. otherwise `key_file`.
+
+No key means the screen isn't paired yet. That's normal: the screen then shows only the anonymous view. The key value is
+never logged or printed.
+
+## Checking the config
+
+```console
+$ ferroscreend --check-config
+config: /etc/ferroscreen/ferroscreen.toml
+upstream: http://127.0.0.1:8080
+listen: 127.0.0.1:7391
+screen_name: Shack
+key: file /var/lib/ferroscreen/key (missing)
+ok
+```
+
+The key state is `ok`, `missing` (not paired), `unreadable: <reason>` or `malformed`. The last two are errors. The exit
+code is 0 when the config is usable and 1 otherwise.
