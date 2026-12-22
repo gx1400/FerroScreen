@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/ferroscreend"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/gx1400/FerroScreen"
+
+# Same lint set as FerroSpot, so code moves between the two repos cleanly.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+# Integer overflow aborts instead of wrapping silently (as FerroSpot).
+overflow-checks = true
