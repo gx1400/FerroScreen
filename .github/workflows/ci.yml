@@ -28,6 +28,7 @@ jobs:
   rust:
     name: Rust (fmt, clippy, test, coverage)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,6 +65,7 @@ jobs:
   cargo-deny:
     name: Rust supply chain (cargo-deny)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,21 +77,32 @@ jobs:
   shell:
     name: Shell (shellcheck, bats)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # install/ (#17) and session/ (#14) don't exist yet: both steps pass
-      # with a notice until they do, then check every script in them.
+      # with a notice until they do. shellcheck takes every file under them
+      # named *.sh or *.bash, or whose first line is a sh, bash or dash
+      # shebang. A script with neither (such as labwc's autostart) is added
+      # by name in the PR that adds the file.
       - name: shellcheck
         run: |
           shellcheck --version
-          files=$(find install session -type f \( -name '*.sh' -o -name '*.bash' \) 2>/dev/null | sort)
+          shebang='^#![[:space:]]*[^[:space:]]*(/|env[[:space:]]+)(sh|bash|dash)([[:space:]]|$)'
+          files=$(find install session -type f 2>/dev/null | sort | while IFS= read -r f; do
+            case "$f" in
+              *.sh | *.bash) printf '%s\n' "$f" ;;
+              *) if head -n 1 "$f" | grep -Eq "$shebang"; then printf '%s\n' "$f"; fi ;;
+            esac
+          done)
           if [ -z "$files" ]; then
             echo "::notice::no shell scripts under install/ or session/ yet"
             exit 0
           fi
           printf '%s\n' "$files" | tr '\n' '\0' | xargs -0 shellcheck
+      # bats only finds *.bats files under install/ and session/.
       - name: bats
         run: |
           tests=$(find install session -type f -name '*.bats' 2>/dev/null | sort)
@@ -105,6 +118,7 @@ jobs:
   gitleaks:
     name: Secret scan (gitleaks)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -119,6 +133,7 @@ jobs:
   cross:
     name: Release build (${{ matrix.target }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -181,6 +196,7 @@ jobs:
     if: always()
     needs: [rust, cargo-deny, shell, gitleaks, cross]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: All jobs passed
         env:
