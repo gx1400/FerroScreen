@@ -4,6 +4,7 @@
 //! logs; the proxy itself comes with #10.
 
 pub mod config;
+pub mod display;
 pub mod gate;
 pub mod key;
 
