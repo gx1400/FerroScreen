@@ -50,7 +50,7 @@ the open issues list the work after that.
 | [`udev/`](udev/README.md) | udev rules (backlight access for the `ferroscreen` group) |
 | [`install/`](install/README.md) | `ferroscreen-install.sh` |
 | [`displays/`](displays/README.md) | `config.txt` snippets and notes per tested panel |
-| [`docs/`](docs/README.md) | Requirements, decisions and user docs |
+| [`docs/`](docs/README.md) | Requirements, decisions, the [security model](docs/security.md) and user docs |
 
 ## Contributing
 

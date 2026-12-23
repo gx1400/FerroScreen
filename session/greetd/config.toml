@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# /etc/greetd/config.toml for a FerroScreen kiosk (#14). Installed by #17.
+#
+# At boot, greetd logs the unprivileged `ferroscreen` user straight into
+# labwc: no password, no prompt. logind makes that session the active one on
+# seat0 and hands labwc the display and input devices, so the user needs no
+# `video`, `render` or `input` group for the session itself (checked on both
+# test beds).
+
+[terminal]
+# The kiosk's VT. tty1 keeps its getty, so `systemctl stop greetd` leaves a
+# console to log in on.
+vt = 7
+
+# Runs once per boot.
+[initial_session]
+command = "labwc"
+user = "ferroscreen"
+
+# What greetd shows if the kiosk session ever ends: a text login on the same
+# VT. The `ferroscreen` account has a locked password, so nobody gets back in
+# as the kiosk user from here. The kiosk itself returns at the next boot.
+[default_session]
+command = "agreety --cmd /bin/sh"
+user = "_greetd"

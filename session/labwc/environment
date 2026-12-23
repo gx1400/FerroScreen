@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# ~ferroscreen/.config/labwc/environment (#14): variables labwc sets before
+# it reads rc.xml. One NAME=value per line.
+
+# Take Ctrl+Alt+F1..F12 out of the keymap, so nobody at the keyboard can
+# switch away from the kiosk to a console (FS-NFR-16). labwc acts on those
+# keys itself and has no rc.xml setting for them.
+XKB_DEFAULT_OPTIONS=srvrkeys:none
