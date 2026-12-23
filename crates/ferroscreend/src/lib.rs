@@ -84,13 +84,13 @@ pub async fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
     TcpListener::bind(addr).await
 }
 
-/// The routes on the proxy origin, all behind the request gate (FS-SR-10).
-/// Only a health check so far: what passes the gate gets `404` until the
-/// forwarding part of #10.
-pub fn router() -> Router {
+/// The routes on the proxy origin, all behind the request gate (FS-SR-7, 8,
+/// 10). `own` is the listener's bound address. Only a health check so far:
+/// what passes the gate gets `404` until the forwarding part of #10.
+pub fn router(own: SocketAddr) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
-        .layer(axum::middleware::from_fn(gate::layer))
+        .layer(axum::middleware::from_fn_with_state(own, gate::layer))
 }
 
 /// Serves until `shutdown` resolves.
@@ -98,7 +98,9 @@ pub async fn serve(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
-    axum::serve(listener, router())
+    // The gate needs the peer address, so the service is made per connection.
+    let app = router(listener.local_addr()?).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
 }
@@ -142,7 +144,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn get(addr: SocketAddr, path: &str) -> String {
-        send(addr, &format!("GET {path}"), "Host: x").await
+        send(addr, &format!("GET {path}"), &format!("Host: {addr}")).await
     }
 
     /// One raw request, so the path and headers arrive exactly as written.
@@ -195,9 +197,20 @@ mod tests {
         let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
         let server = tokio::spawn(serve(listener, std::future::pending()));
         let host = format!("Host: {addr}");
-        let host = host.as_str();
+        let own = format!("{host}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: same-origin");
+        let evil = format!("{host}\r\nOrigin: http://evil.example\r\nSec-Fetch-Site: cross-site");
+        let nav = format!("{evil}\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document");
+        let (host, own, evil, nav) = (host.as_str(), own.as_str(), evil.as_str(), nav.as_str());
         #[rustfmt::skip]
         let cases = [
+            ("GET /healthz", "Host: evil.example", "403 wrong_host"),
+            ("GET /nope", "Host: localhost", "403 wrong_host"),
+            ("GET /healthz", evil, "403 other_origin"),
+            ("POST /api/v1/links/ysf", evil, "403 other_origin"),
+            ("GET /healthz", nav, "200"),
+            ("PUT /api/v1/config", nav, "403 other_origin"),
+            ("PUT /api/v1/config", own, "403 not_on_a_screen"),
+            ("POST /api/v1/links/ysf", own, "404"),
             ("GET /api/v1/x/../config", host, "400 path_not_canonical"),
             ("PUT /api/v1//config", host, "400 path_not_canonical"),
             ("PUT /api/v1/%63onfig", host, "400 path_not_canonical"),

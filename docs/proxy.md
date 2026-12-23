@@ -9,10 +9,23 @@ Forwarding itself is not built yet: a request that passes the gate gets `404`.
 
 ## The checks, in order
 
-| Refused | Answer | `error` |
-|---|---|---|
-| A path that isn't in canonical form | `400` | `path_not_canonical` |
-| A request on the deny list | `403` | `not_on_a_screen` |
+| # | Refused | Answer | `error` |
+|---|---|---|---|
+| 1 | A peer that isn't a loopback address | `403` | `peer_not_local` |
+| 2 | A `Host` header that isn't the listener's own address and port (`127.0.0.1:7391`), a missing or repeated one, or a request line that names another host | `403` | `wrong_host` |
+| 3 | An `Origin` other than the listener's own (`http://127.0.0.1:7391`), or a `Sec-Fetch-Site` other than `same-origin` or `none` | `403` | `other_origin` |
+| 4 | A path that isn't in canonical form | `400` | `path_not_canonical` |
+| 5 | A request on the deny list | `403` | `not_on_a_screen` |
+
+Checks 2 and 3 stop a page in another browser, or on another site, from using the screen's key through DNS rebinding or
+a cross-site request (FS-SR-7 and FS-SR-8 of the threat model). They don't stop another program on the same machine,
+which can send any header it likes.
+
+- **`localhost` is refused too.** The kiosk must load the page by the address in `listen`, for example
+  `http://127.0.0.1:7391/screen`.
+- **The one exception to check 3** is a top-level page load: a `GET` with `Sec-Fetch-Mode: navigate` and
+  `Sec-Fetch-Dest: document`. It lets FerroScreen's own pages on another port link to the proxied page. A `GET` changes
+  nothing in FerroSpot, and the exception doesn't cover checks 1, 2, 4 or 5.
 
 **Canonical form.** The path starts with `/`; has no empty, `.` or `..` segment (one trailing slash is fine); has no
 backslash, space or control character; and uses a percent-escape only for a space (`%20`) or a non-ASCII byte. So
