@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# ~ferroscreen/.config/labwc/autostart (#14). labwc runs this file with sh
+# once the session is up and WAYLAND_DISPLAY is set; the first line is only
+# there so that shellcheck knows the dialect.
+#
+# The helper and the browser are systemd user units, so systemd restarts them
+# when they die. Neither is enabled on its own: they are started here, after
+# the compositor, because both need its Wayland socket (the browser to draw,
+# the helper to blank the screen).
+
+# labwc passes its environment to the user manager only when a D-Bus session
+# bus is around, and a Lite image may have none. Do it here either way.
+systemctl --user import-environment WAYLAND_DISPLAY
+
+systemctl --user --no-block start ferroscreend.service ferroscreen-kiosk.service

@@ -1,0 +1,75 @@
+<?xml version="1.0"?>
+<!--
+  SPDX-License-Identifier: GPL-3.0-or-later
+  ~ferroscreen/.config/labwc/rc.xml for the FerroScreen kiosk (#14).
+
+  The session shows one full-screen browser window and nothing else. This
+  file takes away everything in labwc that would let someone leave it:
+  default key and mouse bindings, menus and window decorations.
+-->
+<labwc_config>
+
+  <!--
+    Keyboard. labwc loads its default keybinds (terminal on Super+Return,
+    window switcher, window menu, ...) unless rc.xml defines a keybind and
+    has no <default /> element. So: one keybind, no <default />.
+
+    The one keybind is a placeholder with the action None: labwc drops it
+    after reading the file, which leaves no keybinds at all. Every key
+    therefore reaches the page, including the ones the screen UI needs
+    (arrows, Tab, Enter, Escape, digits: FS-FR-14). Alt+F4 reaches Chromium
+    too; if the browser closes on it, its unit starts it again.
+
+    Never add an Exit, Execute, ShowMenu or Reconfigure action to this file.
+    VT switching (Ctrl+Alt+F1..F12) is turned off in the `environment` file.
+    Browser shortcuts (new window, dev tools) are Chromium's policy: #16.
+  -->
+  <keyboard>
+    <keybind key="A-F4">
+      <action name="None" />
+    </keybind>
+  </keyboard>
+
+  <!--
+    Mouse. The same rule: with a mousebind and no <default />, labwc's
+    defaults (root menu on a right-click on the bare desktop, window moving
+    and resizing with Alt) are gone. What stays is focus on click; the click
+    itself still goes to the page.
+
+    FS-FR-13: the cursor hides after 3 s without movement and comes back when
+    the mouse moves. On a touch-only screen it therefore stays hidden.
+  -->
+  <mouse>
+    <hideCursor>yes</hideCursor>
+    <hideCursorDelay>3000</hideCursorDelay>
+    <context name="Client">
+      <mousebind button="Left" action="Press">
+        <action name="Focus" />
+        <action name="Raise" />
+      </mousebind>
+      <mousebind button="Middle" action="Press">
+        <action name="Focus" />
+        <action name="Raise" />
+      </mousebind>
+      <mousebind button="Right" action="Press">
+        <action name="Focus" />
+        <action name="Raise" />
+      </mousebind>
+    </context>
+  </mouse>
+
+  <!-- No title bar or border on any window, whatever the client asks for. -->
+  <windowRules>
+    <windowRule identifier="*" serverDecoration="no" />
+  </windowRules>
+
+  <!--
+    Touch. With one output, labwc maps the touchscreen to it by itself: the
+    7" DSI panel on rig-pi4 needed no setting. A box with more than one
+    output, or a rotated panel, names the output here; #21 (rotation, touch
+    mapping, calibration) fills this in:
+
+    <touch deviceName="" mapToOutput="DSI-1" />
+  -->
+
+</labwc_config>
