@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod display;
+pub mod gate;
 pub mod key;
 
 use std::fmt::Write as _;
@@ -84,9 +85,13 @@ pub async fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
     TcpListener::bind(addr).await
 }
 
-/// The routes on the proxy origin. Only a health check until #10.
+/// The routes on the proxy origin, all behind the request gate (FS-SR-10).
+/// Only a health check so far: what passes the gate gets `404` until the
+/// forwarding part of #10.
 pub fn router() -> Router {
-    Router::new().route("/healthz", get(|| async { "ok\n" }))
+    Router::new()
+        .route("/healthz", get(|| async { "ok\n" }))
+        .layer(axum::middleware::from_fn(gate::layer))
 }
 
 /// Serves until `shutdown` resolves.
@@ -138,10 +143,15 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn get(addr: SocketAddr, path: &str) -> String {
+        send(addr, &format!("GET {path}"), "Host: x").await
+    }
+
+    /// One raw request, so the path and headers arrive exactly as written.
+    async fn send(addr: SocketAddr, line: &str, headers: &str) -> String {
         let mut s = tokio::net::TcpStream::connect(addr)
             .await
             .unwrap_or_else(|e| panic!("{e}"));
-        let req = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let req = format!("{line} HTTP/1.1\r\n{headers}\r\nConnection: close\r\n\r\n");
         s.write_all(req.as_bytes())
             .await
             .unwrap_or_else(|e| panic!("{e}"));
@@ -174,6 +184,42 @@ mod tests {
         );
         let _ = tx.send(());
         assert!(server.await.is_ok_and(|r| r.is_ok()));
+    }
+
+    /// The gate over a real socket: it is in front of every route and the
+    /// `404`, and a refusal carries the `FerroScreen` body.
+    #[tokio::test]
+    async fn the_gate_is_in_front_of_everything() {
+        let listener = bind("127.0.0.1:0".parse().unwrap_or_else(|e| panic!("{e}")))
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+        let server = tokio::spawn(serve(listener, std::future::pending()));
+        let host = format!("Host: {addr}");
+        let host = host.as_str();
+        #[rustfmt::skip]
+        let cases = [
+            ("GET /api/v1/x/../config", host, "400 path_not_canonical"),
+            ("PUT /api/v1//config", host, "400 path_not_canonical"),
+            ("PUT /api/v1/%63onfig", host, "400 path_not_canonical"),
+            ("GET /healthz/../healthz", host, "400 path_not_canonical"),
+            ("PUT /api/v1/config", host, "403 not_on_a_screen"),
+            ("PUT /API/v1/config/?x=1", host, "403 not_on_a_screen"),
+            ("POST /api/v1/auth/login", host, "403 not_on_a_screen"),
+            ("GET /healthz", host, "200"),
+            ("GET /api/v1/auth/session", host, "404"),
+            ("POST /api/v1/links/ysf", host, "404"),
+            ("POST /api/v1/services/mmdvm-host/restart", host, "404"),
+        ];
+        for (line, headers, want) in cases {
+            let got = send(addr, line, headers).await;
+            let (status, error) = want.split_once(' ').unwrap_or((want, "-"));
+            let start = format!("HTTP/1.1 {status}");
+            assert!(got.starts_with(&start), "{line}: {got}");
+            let body = format!("{{\"source\":\"ferroscreen\",\"error\":\"{error}\",");
+            assert_eq!(got.contains(&body), error != "-", "{line}: {got}");
+        }
+        server.abort();
     }
 
     #[tokio::test]
