@@ -1,34 +1,52 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Rotation and touch mapping for the kiosk session (#21).
+# Rotation, touch mapping and touch calibration for the kiosk session (#21).
 #
 #   ferroscreen-display configure ROTATE [OUTPUT]
 #       Run by the installer (#17) as the step for its ROTATE setting.
 #       ROTATE is 0, 90, 180 or 270 degrees clockwise. OUTPUT is the
 #       output's name (DSI-1, HDMI-A-1, ...); leave it out on a box with one
-#       output. Rewrites the touch block of rc.xml and saves both values for
-#       `apply`. Safe to run again. Run it as the kiosk user, never as root:
-#       the files are in that user's own directory, and a root write there
-#       could be redirected through a link the user planted. It refuses
-#       euid 0; the installer runs it with
-#         runuser -u ferroscreen -- /usr/libexec/ferroscreen/ferroscreen-display configure ...
+#       output. Rewrites the touch block of rc.xml and saves the values for
+#       `apply`. Safe to run again; a calibration is kept while the rotation
+#       stays the same, and dropped when it changes.
+#   ferroscreen-display calibrate < SAMPLES
+#       Fits a touch calibration to SAMPLES and writes it into rc.xml, on top
+#       of the rotation. SAMPLES come on stdin, never on the command line: one
+#       line per touch, "TX TY SX SY", where TX TY is the target that was
+#       shown and SX SY where the touch landed, both as fractions of the
+#       screen's width and height (0..1, from the top left), taken with the
+#       current rc.xml in effect. 3 to 16 lines; four corners is the usual.
+#       labwc reads the new matrix at the next session start.
+#   ferroscreen-display calibrate reset
+#       Drops the calibration and keeps the rotation.
 #   ferroscreen-display apply
 #       Run by labwc's autostart: rotates the output with wlr-randr. labwc
 #       has no rc.xml setting for an output's transform.
 #
-# Why rc.xml as well: labwc doesn't turn touch input with the output. Its
-# docs say to set a libinput calibrationMatrix for touch devices, and the
-# four matrices below are the ones labwc-config(5) lists for each rotation.
+# configure and calibrate run as the kiosk user, never as root: the files
+# are in that user's own directory. They refuse euid 0; the installer runs
+#   runuser -u ferroscreen -- /usr/libexec/ferroscreen/ferroscreen-display configure ...
+# Every write goes to a new mktemp file next to its target, which is then
+# renamed over it, and a target that is a symlink is refused.
+#
+# Why rc.xml: labwc doesn't turn touch input with the output. Its docs say
+# to set a libinput calibrationMatrix for touch devices, and the four
+# matrices below are the ones labwc-config(5) lists for each rotation. A
+# calibration goes into the same matrix, so no udev rule (and no root) is
+# needed; see docs/decisions.md.
 #
 # Files, in FERROSCREEN_LABWC_DIR (default ~/.config/labwc, next to the
-# other labwc files): rc.xml, and ferroscreen-display with the two values.
-# That file is read line by line, never sourced.
+# other labwc files): rc.xml, and ferroscreen-display with the values
+# (rotate=, output= and, after calibrate, calibration=). That file is read
+# line by line, never sourced.
 #
-# Exit status: 0 done, 64 bad command line, 78 a setting or file it can't
-# use (nothing is changed then).
+# Exit status: 0 done, 64 bad command line, 65 samples it can't use, 78 a
+# setting or file it can't use. Nothing is changed on a non-zero status.
 
 set -u
+LC_ALL=C
+export LC_ALL
 
 dir=${FERROSCREEN_LABWC_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/labwc}
 rc="$dir/rc.xml"
@@ -41,9 +59,20 @@ die() {
   exit 78
 }
 
+bad_samples() {
+  printf 'ferroscreen-display: %s\n' "$1" >&2
+  exit 65
+}
+
 usage() {
-  printf 'usage: ferroscreen-display configure 0|90|180|270 [OUTPUT]\n       ferroscreen-display apply\n' >&2
+  printf 'usage: ferroscreen-display configure 0|90|180|270 [OUTPUT]\n       ferroscreen-display calibrate [reset] < SAMPLES\n       ferroscreen-display apply\n' >&2
   exit 64
+}
+
+not_root() {
+  if [ "$(id -u)" = 0 ]; then
+    die "$1 must run as the kiosk user, not root: runuser -u ferroscreen -- /usr/libexec/ferroscreen/ferroscreen-display $1${2:+ $2}"
+  fi
 }
 
 check_rotate() {
@@ -62,84 +91,243 @@ check_output() {
   [ ${#1} -le 32 ] || die "the output name '$1' is too long"
 }
 
-# labwc-config(5), TOUCH and LIBINPUT: the matrix for each clockwise turn.
-matrix() {
-  case $1 in
-    90) echo '0 -1 1 1 0 0' ;;
-    180) echo '-1 0 1 0 -1 1' ;;
-    270) echo '0 1 0 -1 0 1' ;;
-  esac
+# Exactly N plain decimal numbers (-?digits[.digits]), at most 12 characters
+# each, separated by single spaces.
+numbers() {
+  printf '%s\n' "$2" | awk -v n="$1" '
+    { if (NF != n) exit 1
+      for (i = 1; i <= NF; i++)
+        if ($i !~ /^-?[0-9]+(\.[0-9]+)?$/ || length($i) > 12) exit 1
+      rebuilt = $1; for (i = 2; i <= NF; i++) rebuilt = rebuilt " " $i
+      if (rebuilt != $0) exit 1 }
+    END { if (NR != 1) exit 1 }'
 }
 
-configure() {
-  if [ $# -lt 1 ] || [ $# -gt 2 ]; then
-    die "configure takes a rotation and an optional output name"
-  fi
-  # The temp names below are predictable and the writes follow links, which
-  # is fine for the kiosk user on its own files and unsafe for root there.
-  if [ "$(id -u)" = 0 ]; then
-    die "configure must run as the kiosk user, not root: runuser -u ferroscreen -- /usr/libexec/ferroscreen/ferroscreen-display configure $*"
-  fi
-  rotate=$1
-  output=${2:-}
-  check_rotate "$rotate"
-  check_output "$output"
-
-  [ -f "$rc" ] || die "no rc.xml at $rc"
-  if [ "$(grep -cxF "  $begin" "$rc")" -ne 1 ] || [ "$(grep -cxF "  $end" "$rc")" -ne 1 ]; then
-    die "$rc must hold the touch block's two marker lines exactly once; copy it from session/labwc/rc.xml again"
-  fi
-
-  block=
-  if [ -n "$output" ]; then
-    block="  <touch deviceName=\"\" mapToOutput=\"$output\" mouseEmulation=\"no\" />"
-  fi
-  if [ "$rotate" != 0 ]; then
-    block="${block:+$block
-}  <libinput>
-    <device category=\"touch\">
-      <calibrationMatrix>$(matrix "$rotate")</calibrationMatrix>
-    </device>
-  </libinput>"
-  fi
-
-  # Write next to the file, keep its mode and owner, then swap it in.
-  tmp="$rc.new.$$"
-  cp -p "$rc" "$tmp" || die "can't write next to $rc"
-  if ! BLOCK=$block awk -v begin="  $begin" -v end="  $end" '
-    $0 == begin { print; if (ENVIRON["BLOCK"] != "") print ENVIRON["BLOCK"]; skip = 1; next }
-    $0 == end { skip = 0 }
-    !skip { print }
-  ' "$rc" > "$tmp" || ! mv -f "$tmp" "$rc"; then
-    rm -f "$tmp"
-    die "can't rewrite $rc"
-  fi
-
-  if ! printf 'rotate=%s\noutput=%s\n' "$rotate" "$output" > "$settings.new.$$" ||
-    ! mv -f "$settings.new.$$" "$settings"; then
-    rm -f "$settings.new.$$"
-    die "can't write $settings"
-  fi
+check_calibration() {
+  [ -z "$1" ] || numbers 6 "$1" ||
+    die "$settings: calibration= must be six numbers; run 'ferroscreen-display calibrate reset'"
 }
 
-apply() {
-  [ $# -eq 0 ] || usage
-  # No settings file: the installer was never asked to rotate. Nothing to do.
-  [ -f "$settings" ] || exit 0
-
-  rotate=
+# Reads the settings file into rotate, output and calibration. With no file,
+# the installer never set anything: rotation 0, no output, no calibration.
+read_settings() {
+  rotate=0
   output=
+  calibration=
+  [ -f "$settings" ] || return 0
+  rotate=
   n=0
   while IFS= read -r line; do
     n=$((n + 1))
     case $line in
       rotate=*) rotate=${line#rotate=} ;;
       output=*) output=${line#output=} ;;
-      *) die "$settings line $n: not rotate= or output=; run 'ferroscreen-display configure' again" ;;
+      calibration=*) calibration=${line#calibration=} ;;
+      *) die "$settings line $n: not rotate=, output= or calibration=; run 'ferroscreen-display configure' again" ;;
     esac
   done < "$settings"
   check_rotate "$rotate"
   check_output "$output"
+  check_calibration "$calibration"
+}
+
+# labwc-config(5), TOUCH and LIBINPUT: the matrix for each clockwise turn.
+matrix() {
+  case $1 in
+    0) echo '1 0 0 0 1 0' ;;
+    90) echo '0 -1 1 1 0 0' ;;
+    180) echo '-1 0 1 0 -1 1' ;;
+    270) echo '0 1 0 -1 0 1' ;;
+  esac
+}
+
+# The matrix for rc.xml: the calibration (if any) after the rotation. Empty
+# when neither is set, which leaves labwc's default.
+touch_matrix() {
+  if [ -z "$2" ]; then
+    [ "$1" = 0 ] || matrix "$1"
+    return 0
+  fi
+  printf '%s %s\n' "$2" "$(matrix "$1")" | awk '{
+    # C = ($1..$6), R = ($7..$12), both the top two rows of a 3x3 affine
+    # matrix. Print C x R.
+    m[1] = $1 * $7 + $2 * $10;  m[2] = $1 * $8 + $2 * $11;  m[3] = $1 * $9 + $2 * $12 + $3
+    m[4] = $4 * $7 + $5 * $10;  m[5] = $4 * $8 + $5 * $11;  m[6] = $4 * $9 + $5 * $12 + $6
+    s = ""
+    for (i = 1; i <= 6; i++) { v = sprintf("%.6f", m[i]); if (v == "-0.000000") v = "0.000000"; s = s (i > 1 ? " " : "") v }
+    print s }'
+}
+
+# write_file TARGET [MODE]: stdin to a new mktemp file next to TARGET, then
+# renamed over it. Keeps TARGET's mode, or uses MODE for a new file. Refuses
+# a TARGET that is a symlink. It runs at the end of a pipe, in a subshell,
+# so it removes its own temp file on every failure.
+write_file() {
+  [ ! -L "$1" ] || die "$1 is a symlink; refusing to write through it"
+  tmp=$(mktemp "$dir/.ferroscreen-display.XXXXXX") || die "can't write in $dir"
+  mode=${2:-644}
+  if [ -e "$1" ]; then
+    mode=$(stat -c %a "$1") || mode=
+  fi
+  if [ -z "$mode" ] || ! cat > "$tmp" || ! chmod "$mode" "$tmp" || ! mv -f "$tmp" "$1"; then
+    rm -f "$tmp"
+    die "can't replace $1"
+  fi
+}
+
+check_rc() {
+  [ -f "$rc" ] || die "no rc.xml at $rc"
+  [ ! -L "$rc" ] || die "$rc is a symlink; refusing to write through it"
+  if [ "$(grep -cxF "  $begin" "$rc")" -ne 1 ] || [ "$(grep -cxF "  $end" "$rc")" -ne 1 ]; then
+    die "$rc must hold the touch block's two marker lines exactly once; copy it from session/labwc/rc.xml again"
+  fi
+}
+
+# save ROTATE OUTPUT CALIBRATION: the settings file, then rc.xml. If rc.xml
+# can't be written, the old settings file goes back, so the two never
+# disagree.
+save() {
+  block=
+  if [ -n "$2" ]; then
+    block="  <touch deviceName=\"\" mapToOutput=\"$2\" mouseEmulation=\"no\" />"
+  fi
+  m=$(touch_matrix "$1" "$3")
+  if [ -n "$m" ]; then
+    block="${block:+$block
+}  <libinput>
+    <device category=\"touch\">
+      <calibrationMatrix>$m</calibrationMatrix>
+    </device>
+  </libinput>"
+  fi
+
+  old=
+  if [ -f "$settings" ]; then
+    old=$(cat "$settings") || die "can't read $settings"
+  fi
+  printf 'rotate=%s\noutput=%s\n%s' "$1" "$2" "${3:+calibration=$3
+}" | write_file "$settings" 644 || exit 78
+
+  if ! new_rc=$(BLOCK=$block awk -v begin="  $begin" -v end="  $end" '
+    $0 == begin { print; if (ENVIRON["BLOCK"] != "") print ENVIRON["BLOCK"]; skip = 1; next }
+    $0 == end { skip = 0 }
+    !skip { print }
+  ' "$rc") || ! printf '%s\n' "$new_rc" | write_file "$rc"; then
+    if [ -n "$old" ]; then
+      printf '%s\n' "$old" | write_file "$settings"
+    else
+      rm -f "$settings"
+    fi
+    die "can't rewrite $rc"
+  fi
+}
+
+configure() {
+  if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+    die "configure takes a rotation and an optional output name"
+  fi
+  not_root configure "$*"
+  new_rotate=$1
+  new_output=${2:-}
+  check_rotate "$new_rotate"
+  check_output "$new_output"
+  check_rc
+
+  # Keep a calibration made for this rotation. A broken settings file is
+  # replaced: running configure again is the way to repair it.
+  keep=
+  if old_settings=$( (read_settings && printf '%s\n%s' "$rotate" "$calibration") 2> /dev/null); then
+    old_rotate=$(printf '%s\n' "$old_settings" | sed -n 1p)
+    old_calibration=$(printf '%s\n' "$old_settings" | sed -n 2p)
+    if [ -n "$old_calibration" ]; then
+      if [ "$old_rotate" = "$new_rotate" ]; then
+        keep=$old_calibration
+      else
+        printf 'ferroscreen-display: the rotation changed, so the touch calibration was dropped; calibrate again\n' >&2
+      fi
+    fi
+  fi
+  save "$new_rotate" "$new_output" "$keep"
+}
+
+# Least-squares fit of the samples on stdin: the affine map D from where the
+# touch landed to the target. Prints the new calibration, D x CURRENT, as six
+# numbers, or "error: ..." for samples it can't use.
+fit() {
+  awk -v current="$1" '
+    function bad(msg) { print "error: " msg; failed = 1; exit }
+    function abs(v) { return v < 0 ? -v : v }
+    function det3(a, b, c, d, e, f, g, h, i) { return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g) }
+    {
+      if (NF != 4) bad("line " NR ": expected four numbers, TX TY SX SY")
+      for (i = 1; i <= 4; i++)
+        if ($i !~ /^-?[0-9]+(\.[0-9]+)?$/ || length($i) > 12) bad("line " NR ": \"" $i "\" is not a plain decimal number")
+      if ($1 < 0 || $1 > 1 || $2 < 0 || $2 > 1) bad("line " NR ": a target must be inside the screen, 0..1")
+      if ($3 < -0.5 || $3 > 1.5 || $4 < -0.5 || $4 > 1.5) bad("line " NR ": the touch is too far off the screen")
+      if (NR > 16) bad("more than 16 samples")
+      n++; tx[n] = $1; ty[n] = $2; sx[n] = $3; sy[n] = $4
+    }
+    END {
+      if (failed) exit
+      if (n < 3) { print "error: at least 3 samples are needed, got " n; exit }
+      # Normal equations: N (a b c)^T = (sum sx*t, sum sy*t, sum t).
+      for (k = 1; k <= n; k++) {
+        xx += sx[k] * sx[k]; xy += sx[k] * sy[k]; yy += sy[k] * sy[k]; x += sx[k]; y += sy[k]
+        ux += sx[k] * tx[k]; uy += sy[k] * tx[k]; u += tx[k]
+        vx += sx[k] * ty[k]; vy += sy[k] * ty[k]; v += ty[k]
+      }
+      dn = det3(xx, xy, x, xy, yy, y, x, y, n)
+      if (abs(dn) < 1e-6 * n * n) { print "error: the touches lie on one line; touch targets in different corners"; exit }
+      a = det3(ux, xy, x, uy, yy, y, u, y, n) / dn
+      b = det3(xx, ux, x, xy, uy, y, x, u, n) / dn
+      c = det3(xx, xy, ux, xy, yy, uy, x, y, u) / dn
+      d = det3(vx, xy, x, vy, yy, y, v, y, n) / dn
+      e = det3(xx, vx, x, xy, vy, y, x, v, n) / dn
+      f = det3(xx, xy, vx, xy, yy, vy, x, y, v) / dn
+      worst = 0
+      for (k = 1; k <= n; k++) {
+        r = abs(a * sx[k] + b * sy[k] + c - tx[k]); if (r > worst) worst = r
+        r = abs(d * sx[k] + e * sy[k] + f - ty[k]); if (r > worst) worst = r
+      }
+      if (worst > 0.05) { printf "error: the touches miss a straight fit by %.0f%% of the screen; try again, touching each target\n", worst * 100; exit }
+      split(current, q, " ")
+      m[1] = a * q[1] + b * q[4];  m[2] = a * q[2] + b * q[5];  m[3] = a * q[3] + b * q[6] + c
+      m[4] = d * q[1] + e * q[4];  m[5] = d * q[2] + e * q[5];  m[6] = d * q[3] + e * q[6] + f
+      det = m[1] * m[5] - m[2] * m[4]
+      if (abs(det) < 0.2 || abs(det) > 5) { print "error: that calibration would shrink or stretch touch too far; try again"; exit }
+      for (i = 1; i <= 6; i++) if (abs(m[i]) > 5) { print "error: that calibration is out of range; try again"; exit }
+      s = ""
+      for (i = 1; i <= 6; i++) { w = sprintf("%.6f", m[i]); if (w == "-0.000000") w = "0.000000"; s = s (i > 1 ? " " : "") w }
+      print s
+    }'
+}
+
+calibrate() {
+  case $# in
+    0) ;;
+    1) [ "$1" = reset ] || usage ;;
+    *) usage ;;
+  esac
+  not_root calibrate "$*"
+  check_rc
+  read_settings
+  if [ $# -eq 1 ]; then
+    save "$rotate" "$output" ""
+    return 0
+  fi
+  result=$(head -c 4096 | fit "${calibration:-1 0 0 0 1 0}")
+  case $result in
+    error:*) bad_samples "${result#error: }" ;;
+  esac
+  numbers 6 "$result" || bad_samples "no calibration came out of those samples"
+  save "$rotate" "$output" "$result"
+}
+
+apply() {
+  [ $# -eq 0 ] || usage
+  # No settings file: the installer was never asked to rotate. Nothing to do.
+  [ -f "$settings" ] || exit 0
+  read_settings
 
   [ "$rotate" != 0 ] || exit 0
 
@@ -160,6 +348,7 @@ cmd=$1
 shift
 case $cmd in
   configure) configure "$@" ;;
+  calibrate) calibrate "$@" ;;
   apply) apply "$@" ;;
   *) usage ;;
 esac

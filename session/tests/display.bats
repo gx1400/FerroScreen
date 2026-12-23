@@ -132,7 +132,150 @@ EOF
   [[ "$output" == *"runuser -u ferroscreen -- /usr/libexec/ferroscreen/ferroscreen-display configure 90 DSI-1"* ]]
   cmp "$rc" "$BATS_TEST_TMPDIR/before"
   [ ! -e "$settings" ]
-  [ -z "$(find "$FERROSCREEN_LABWC_DIR" -name '*.new.*')" ]
+  [ -z "$(find "$FERROSCREEN_LABWC_DIR" -name '.ferroscreen-display.*')" ]
+}
+
+@test "configure refuses an rc.xml or settings file that is a symlink" {
+  mv "$rc" "$BATS_TEST_TMPDIR/real-rc.xml"
+  ln -s "$BATS_TEST_TMPDIR/real-rc.xml" "$rc"
+  run "$display" configure 90 DSI-1
+  [ "$status" -eq 78 ]
+  [[ "$output" == *symlink* ]]
+  [ ! -e "$settings" ]
+  rm "$rc"
+  mv "$BATS_TEST_TMPDIR/real-rc.xml" "$rc"
+
+  : > "$BATS_TEST_TMPDIR/elsewhere"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$settings"
+  cp "$rc" "$BATS_TEST_TMPDIR/before"
+  run "$display" configure 90 DSI-1
+  [ "$status" -eq 78 ]
+  [ ! -s "$BATS_TEST_TMPDIR/elsewhere" ]
+  cmp "$rc" "$BATS_TEST_TMPDIR/before"
+  [ -z "$(find "$FERROSCREEN_LABWC_DIR" -name '.ferroscreen-display.*')" ]
+}
+
+# Samples for calibrate: the four targets at 10 % from each edge, and where a
+# touch lands on a panel whose touch reads 0.9 times the distance from the
+# top left, plus 0.05: the one that needs "0.9 0 0.05 0 0.9 0.05".
+skewed_samples() {
+  printf '%s\n' '0.1 0.1 0.0555556 0.0555556' '0.9 0.1 0.9444444 0.0555556' \
+    '0.9 0.9 0.9444444 0.9444444' '0.1 0.9 0.0555556 0.9444444'
+}
+
+# Touch lands exactly on the targets.
+exact_samples() {
+  printf '%s\n' '0.1 0.1 0.1 0.1' '0.9 0.1 0.9 0.1' '0.9 0.9 0.9 0.9' '0.1 0.9 0.1 0.9'
+}
+
+calibration() {
+  sed -n 's/^calibration=//p' "$settings"
+}
+
+@test "calibrate fits the matrix and writes it to rc.xml" {
+  run "$display" calibrate < <(skewed_samples)
+  [ "$status" -eq 0 ]
+  [ "$(calibration)" = '0.900000 0.000000 0.050000 0.000000 0.900000 0.050000' ]
+  [[ "$(touch_block)" == *'<calibrationMatrix>0.900000 0.000000 0.050000 0.000000 0.900000 0.050000</calibrationMatrix>'* ]]
+  [ "$(sed -n 1,2p "$settings")" = $'rotate=0\noutput=' ]
+  well_formed
+}
+
+@test "calibrate puts the calibration after the rotation" {
+  "$display" configure 90 DSI-1
+  run "$display" calibrate < <(skewed_samples)
+  [ "$status" -eq 0 ]
+  # C x R(90) with R(90) = 0 -1 1 / 1 0 0.
+  [[ "$(touch_block)" == *'<calibrationMatrix>0.000000 -0.900000 0.950000 0.900000 0.000000 0.050000</calibrationMatrix>'* ]]
+  [[ "$(touch_block)" == *'mapToOutput="DSI-1"'* ]]
+  [ "$(grep -c '<calibrationMatrix>' "$rc")" -eq 1 ]
+  well_formed
+}
+
+@test "calibrate fits a panel with a mirrored axis" {
+  printf '%s\n' '0.1 0.1 0.9 0.1' '0.9 0.1 0.1 0.1' '0.9 0.9 0.1 0.9' '0.1 0.9 0.9 0.9' |
+    "$display" calibrate
+  [ "$(calibration)" = '-1.000000 0.000000 1.000000 0.000000 1.000000 0.000000' ]
+}
+
+@test "calibrate again starts from the calibration in effect" {
+  "$display" calibrate < <(skewed_samples)
+  # With the first calibration in effect touch lands on target, so a second
+  # run must keep it, not reset to the identity.
+  run "$display" calibrate < <(exact_samples)
+  [ "$status" -eq 0 ]
+  [ "$(calibration)" = '0.900000 0.000000 0.050000 0.000000 0.900000 0.050000' ]
+}
+
+@test "configure keeps the calibration for the same rotation and drops it for another" {
+  "$display" configure 180 DSI-1
+  "$display" calibrate < <(skewed_samples)
+  run "$display" configure 180 DSI-1
+  [ "$status" -eq 0 ]
+  [ -n "$(calibration)" ]
+  run "$display" configure 90 DSI-1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"calibrate again"* ]]
+  [ -z "$(calibration)" ]
+  [[ "$(touch_block)" == *'<calibrationMatrix>0 -1 1 1 0 0</calibrationMatrix>'* ]]
+}
+
+@test "calibrate reset keeps the rotation only" {
+  "$display" configure 270 HDMI-A-1
+  "$display" calibrate < <(skewed_samples)
+  run "$display" calibrate reset
+  [ "$status" -eq 0 ]
+  [ "$(cat "$settings")" = $'rotate=270\noutput=HDMI-A-1' ]
+  [[ "$(touch_block)" == *'<calibrationMatrix>0 1 0 -1 0 1</calibrationMatrix>'* ]]
+}
+
+@test "calibrate refuses samples it can't use, and changes nothing" {
+  "$display" configure 90 DSI-1
+  cp "$rc" "$BATS_TEST_TMPDIR/before"
+  cp "$settings" "$BATS_TEST_TMPDIR/settings-before"
+  bad=(
+    $'0.1 0.1 0.1 0.1\n0.9 0.9 0.9 0.9'                                  # too few
+    $'0.1 0.1 0.1 0.1\n0.5 0.5 0.5 0.5\n0.9 0.9 0.9 0.9\n0.2 0.2 0.2 0.2' # one line
+    $'0.1 0.1 0.1 0.1\n0.9 0.1 0.9 0.1\n0.9 0.9 0.9 0.9\n0.1 0.9 0.5 0.5' # no straight fit
+    $'0.1 0.1 1e1 0.1\n0.9 0.1 0.9 0.1\n0.9 0.9 0.9 0.9'                 # not plain
+    $'0.1 0.1 0.1 0.1"/><x\n0.9 0.1 0.9 0.1\n0.9 0.9 0.9 0.9'            # markup
+    $'1.5 0.1 0.1 0.1\n0.9 0.1 0.9 0.1\n0.9 0.9 0.9 0.9'                 # target off screen
+    $'0.1 0.1 9 0.1\n0.9 0.1 0.9 0.1\n0.9 0.9 0.9 0.9'                   # touch far off
+    $'0.1 0.1 0.45 0.45\n0.9 0.1 0.55 0.45\n0.9 0.9 0.55 0.55\n0.1 0.9 0.45 0.55' # stretch too far
+    ''
+  )
+  for samples in "${bad[@]}"; do
+    run "$display" calibrate <<< "$samples"
+    [ "$status" -eq 65 ]
+    cmp "$rc" "$BATS_TEST_TMPDIR/before"
+    cmp "$settings" "$BATS_TEST_TMPDIR/settings-before"
+  done
+  [ -z "$(find "$FERROSCREEN_LABWC_DIR" -name '.ferroscreen-display.*')" ]
+}
+
+@test "calibrate takes samples on stdin only" {
+  run "$display" calibrate 0.1 0.1 0.1 0.1
+  [ "$status" -eq 64 ]
+  [ ! -e "$settings" ]
+}
+
+@test "calibrate refuses to run as root, and changes nothing" {
+  printf '#!/bin/sh\necho 0\n' > "$bin/id"
+  chmod +x "$bin/id"
+  cp "$rc" "$BATS_TEST_TMPDIR/before"
+  run "$display" calibrate < <(skewed_samples)
+  [ "$status" -eq 78 ]
+  [[ "$output" == *"runuser -u ferroscreen -- /usr/libexec/ferroscreen/ferroscreen-display calibrate"* ]]
+  cmp "$rc" "$BATS_TEST_TMPDIR/before"
+  [ ! -e "$settings" ]
+}
+
+@test "apply reads a settings file with a calibration" {
+  "$display" configure 90 DSI-1
+  "$display" calibrate < <(skewed_samples)
+  run "$display" apply
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALLS")" = "--output DSI-1 --transform 90" ]
 }
 
 @test "apply without settings does nothing" {
@@ -172,7 +315,8 @@ EOF
 }
 
 @test "apply refuses a settings file it didn't write" {
-  for bad in $'rotate=45\noutput=DSI-1' $'rotate=90\noutput=DSI-1;id' $'rotate=90\noutput=$(id)'; do
+  for bad in $'rotate=45\noutput=DSI-1' $'rotate=90\noutput=DSI-1;id' $'rotate=90\noutput=$(id)' \
+    $'rotate=90\noutput=DSI-1\ncalibration=1 0 0 0 1' $'rotate=90\noutput=DSI-1\ncalibration=1 0 0 0 1 $(id)'; do
     printf '%s\n' "$bad" > "$settings"
     run "$display" apply
     [ "$status" -eq 78 ]

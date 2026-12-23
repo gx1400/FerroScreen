@@ -11,7 +11,9 @@ HDMI panels and SPI panels. Rotation, touch mapping and touch calibration are
 
 In the kiosk session, rotate with the installer's `ROTATE` setting: it turns the output and the touch input together
 ([`session/README.md`, Rotation and touch](../session/README.md#rotation-and-touch)). That is the way for every panel
-FerroScreen supports, because the session always runs labwc.
+FerroScreen supports, because the session always runs labwc. A resistive panel whose touch lands beside the finger is
+calibrated with `ferroscreen-display calibrate`
+([`session/README.md`, Touch calibration](../session/README.md#touch-calibration)).
 
 ## Touch Display 2 without a desktop
 
