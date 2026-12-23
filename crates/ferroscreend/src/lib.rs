@@ -4,6 +4,7 @@
 //! logs; the proxy itself comes with #10.
 
 pub mod config;
+pub mod display;
 pub mod key;
 
 use std::fmt::Write as _;

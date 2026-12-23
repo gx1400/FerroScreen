@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# FerroScreen (#18): lets the `video` group, which the unprivileged
+# `ferroscreen` user is in, set the panel's brightness and turn it off and on,
+# so ferroscreend never needs root (FS-NFR-6). udev's GROUP and MODE only apply
+# to device nodes, so the two sysfs attributes are changed when the device
+# appears. The installer (#17) copies this file to /etc/udev/rules.d/.
+ACTION=="add", SUBSYSTEM=="backlight", RUN+="/usr/bin/chgrp video /sys%p/brightness /sys%p/bl_power", RUN+="/usr/bin/chmod g+w /sys%p/brightness /sys%p/bl_power"
