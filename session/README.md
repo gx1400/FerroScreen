@@ -5,8 +5,9 @@ The kiosk session that starts at boot and shows FerroSpot's `/screen` route thro
 | Path | Content | Issue |
 |---|---|---|
 | `greetd/config.toml` | Auto-login of the `ferroscreen` user into labwc at boot | [#14](https://github.com/gx1400/FerroScreen/issues/14) |
-| `labwc/autostart` | Hands `WAYLAND_DISPLAY` to the user manager, then starts the two units below | [#14](https://github.com/gx1400/FerroScreen/issues/14) |
-| `labwc/rc.xml` | No default key or mouse bindings, no decorations, idle cursor hidden | [#14](https://github.com/gx1400/FerroScreen/issues/14) |
+| `labwc/autostart` | Hands `WAYLAND_DISPLAY` to the user manager, applies the rotation, then starts the two units below | [#14](https://github.com/gx1400/FerroScreen/issues/14), [#21](https://github.com/gx1400/FerroScreen/issues/21) |
+| `labwc/rc.xml` | No default key or mouse bindings, no decorations, idle cursor hidden; the touch block for rotation | [#14](https://github.com/gx1400/FerroScreen/issues/14), [#21](https://github.com/gx1400/FerroScreen/issues/21) |
+| `bin/ferroscreen-display` | Rotation and touch mapping: `configure` (installer) and `apply` (autostart). See [Rotation and touch](#rotation-and-touch) | [#21](https://github.com/gx1400/FerroScreen/issues/21) |
 | `labwc/environment` | Takes the VT-switch keys out of the keymap | [#14](https://github.com/gx1400/FerroScreen/issues/14) |
 | `systemd/ferroscreend.service` | User unit for `ferroscreend`: restarts always, sandboxed, writes only `/var/lib/ferroscreen` and the backlight. Config: [`docs/config.md`](../docs/config.md) | [#9](https://github.com/gx1400/FerroScreen/issues/9) |
 | `systemd/ferroscreen-kiosk.service` | User unit for the kiosk browser: restarts always | [#14](https://github.com/gx1400/FerroScreen/issues/14) |
@@ -37,7 +38,8 @@ The installer ([#17](https://github.com/gx1400/FerroScreen/issues/17)) copies th
 | `greetd/config.toml` | `/etc/greetd/config.toml` | 0644 root |
 | `labwc/autostart`, `rc.xml`, `environment` | `/home/ferroscreen/.config/labwc/` | 0644 ferroscreen |
 | `systemd/*.service` | `/etc/systemd/user/` | 0644 root |
-| `bin/ferroscreen-kiosk` | `/usr/libexec/ferroscreen/ferroscreen-kiosk` | 0755 root |
+| `bin/ferroscreen-kiosk`, `bin/ferroscreen-display` | `/usr/libexec/ferroscreen/` | 0755 root |
+| (written by `ferroscreen-display configure`) | `/home/ferroscreen/.config/labwc/ferroscreen-display` | 0644 |
 
 What the files expect from the installer:
 
@@ -62,6 +64,43 @@ A drop-in for `ferroscreen-kiosk.service` can set these. The defaults fit the re
 
 With a setting it can't use, the launcher exits with status 78 and a line in the journal
 (`journalctl --user -u ferroscreen-kiosk`), and systemd doesn't restart it.
+
+## Rotation and touch
+
+Most panels need nothing here: with one output and no rotation, labwc maps touch to the screen by itself (the 7" DSI
+panel on rig-pi4 needed no setting). For a panel mounted another way, or a box with more than one output, the installer
+([#17](https://github.com/gx1400/FerroScreen/issues/17)) takes `ROTATE=0|90|180|270` (degrees clockwise) and an
+optional output name, and runs, as the kiosk user:
+
+```sh
+runuser -u ferroscreen -- /usr/libexec/ferroscreen/ferroscreen-display configure 90 DSI-1
+```
+
+`configure` refuses to run as root (exit 78): it writes inside the kiosk user's own directory, where a root write could
+be redirected through a link that user planted.
+
+That writes two things into `~ferroscreen/.config/labwc/`, and is safe to run again with other values:
+
+- **`rc.xml`, between its two `ferroscreen-display` marker lines:** `<touch mapToOutput="DSI-1">` when an output is
+  named, and for a rotation a libinput `calibrationMatrix` for touch devices. labwc doesn't turn touch with the output
+  on its own; its docs (labwc-config(5), *TOUCH*) say to set that matrix, and the three matrices are the ones they
+  list for 90, 180 and 270 degrees clockwise.
+- **`ferroscreen-display`:** the two values, `rotate=` and `output=`. At each session start, `autostart` runs
+  `ferroscreen-display apply`, which turns the output with `wlr-randr --output DSI-1 --transform 90` (labwc has no
+  `rc.xml` setting for that). The file is read line by line, never sourced. Without an output name, `apply` rotates
+  the only output and refuses to guess when there are several. The package `wlr-randr` is needed only for a rotation.
+
+Output names are the ones `wlr-randr` lists: `DSI-1` for a DSI panel, `HDMI-A-1` and `HDMI-A-2` for the HDMI ports.
+A setting it can't use makes either command exit with status 78 and a line on stderr, and changes nothing; at session
+start the kiosk then comes up unrotated. Touch Display 2 options for a box without labwc (kernel overlay `invx`, `invy`,
+`swapxy`) are in [`displays/`](../displays/README.md).
+
+**The cursor** (FS-FR-13) needs no setting. labwc hides it after `hideCursorDelay` (3 s) without mouse input, and as
+soon as touch input starts; only a mouse or touchpad shows it again. So a touch-only screen shows it at most for the
+first 3 s of the session, and a screen with a mouse (rig-pi5sx) shows it while the mouse moves. Touch has no mouse
+emulation, so a tap never moves it.
+
+Resistive SPI panels need calibration as well; `ferroscreend calibrate` is the second part of #21 and not built yet.
 
 ## Getting out of the kiosk
 
@@ -91,3 +130,7 @@ key or mouse bindings, runs `autostart` with `WAYLAND_DISPLAY` set, and takes `X
 6. The cursor hides 3 s after the mouse stops and returns when it moves (`hideCursor` needs a recent labwc).
 7. Touch lands under the finger on the 7" DSI panel with no `mapToOutput` set.
 8. `systemctl --user show-environment` lists `WAYLAND_DISPLAY`, and both units are active.
+9. For each of `configure 90`, `180` and `270` on a touch panel, then a new session: the page fills the turned screen,
+   and touch lands under the finger in all four corners (#21). Untested so far: if a rotation turns the wrong way,
+   the matrices for 90 and 270 swap.
+10. On the touch-only panel the cursor is gone 3 s after the session starts and never comes back on a tap.

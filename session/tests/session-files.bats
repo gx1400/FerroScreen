@@ -76,6 +76,26 @@ EOF
   [ "$(wc -l < "$CALLS")" -eq 2 ]
 }
 
+@test "autostart applies the rotation before it starts the browser (#21)" {
+  body=$(uncommented "$session/labwc/autostart" hash)
+  apply=$(printf '%s\n' "$body" | grep -n '^/usr/libexec/ferroscreen/ferroscreen-display apply$' | cut -d: -f1)
+  start=$(printf '%s\n' "$body" | grep -n 'start ferroscreend.service ferroscreen-kiosk.service' | cut -d: -f1)
+  [ -n "$apply" ]
+  [ "$apply" -lt "$start" ]
+}
+
+@test "the cursor hides on its own and touch never moves it (FS-FR-13)" {
+  rc=$(uncommented "$session/labwc/rc.xml" xml)
+  # labwc hides the cursor when touch starts and after hideCursorDelay
+  # without pointer input, so a touch-only box never shows it once the
+  # first delay is over. Mouse emulation would move the pointer on touch.
+  delay=$(printf '%s\n' "$rc" | sed -n 's/.*<hideCursorDelay>\([0-9]*\)<\/hideCursorDelay>.*/\1/p')
+  [ -n "$delay" ]
+  [ "$delay" -ge 1000 ]
+  [ "$delay" -le 5000 ]
+  [[ "$rc" != *'mouseEmulation="yes"'* ]]
+}
+
 @test "greetd logs in the ferroscreen user, never root, into labwc" {
   cfg=$(uncommented "$session/greetd/config.toml" hash)
   initial=$(printf '%s\n' "$cfg" | sed -n '/^\[initial_session\]/,/^\[default_session\]/p')
