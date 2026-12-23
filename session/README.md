@@ -7,7 +7,7 @@ The kiosk session that starts at boot and shows FerroSpot's `/screen` route thro
 | `greetd/config.toml` | Auto-login of the `ferroscreen` user into labwc at boot | [#14](https://github.com/gx1400/FerroScreen/issues/14) |
 | `labwc/autostart` | Hands `WAYLAND_DISPLAY` to the user manager, applies the rotation, then starts the two units below | [#14](https://github.com/gx1400/FerroScreen/issues/14), [#21](https://github.com/gx1400/FerroScreen/issues/21) |
 | `labwc/rc.xml` | No default key or mouse bindings, no decorations, idle cursor hidden; the touch block for rotation | [#14](https://github.com/gx1400/FerroScreen/issues/14), [#21](https://github.com/gx1400/FerroScreen/issues/21) |
-| `bin/ferroscreen-display` | Rotation and touch mapping: `configure` (installer) and `apply` (autostart). See [Rotation and touch](#rotation-and-touch) | [#21](https://github.com/gx1400/FerroScreen/issues/21) |
+| `bin/ferroscreen-display` | Rotation, touch mapping and calibration: `configure` (installer), `calibrate` and `apply` (autostart). See [Rotation and touch](#rotation-and-touch) | [#21](https://github.com/gx1400/FerroScreen/issues/21) |
 | `labwc/environment` | Takes the VT-switch keys out of the keymap | [#14](https://github.com/gx1400/FerroScreen/issues/14) |
 | `systemd/ferroscreend.service` | User unit for `ferroscreend`: restarts always, sandboxed, writes only `/var/lib/ferroscreen` and the backlight. Config: [`docs/config.md`](../docs/config.md) | [#9](https://github.com/gx1400/FerroScreen/issues/9) |
 | `systemd/ferroscreen-kiosk.service` | User unit for the kiosk browser: restarts always | [#14](https://github.com/gx1400/FerroScreen/issues/14) |
@@ -100,7 +100,36 @@ soon as touch input starts; only a mouse or touchpad shows it again. So a touch-
 first 3 s of the session, and a screen with a mouse (rig-pi5sx) shows it while the mouse moves. Touch has no mouse
 emulation, so a tap never moves it.
 
-Resistive SPI panels need calibration as well; `ferroscreend calibrate` is the second part of #21 and not built yet.
+### Touch calibration
+
+Capacitive panels need none. A resistive SPI panel whose touch lands beside the finger gets a calibration, written by
+`ferroscreen-display calibrate` as the kiosk user (it refuses root, like `configure`). It reads samples on stdin, one
+line per touch: `TX TY SX SY`, the target that was shown and where the touch landed, both as fractions of the
+screen's width and height from the top left (`0.1 0.1 0.12 0.08`), taken with the current `rc.xml` in effect. Three to
+16 samples; four targets near the corners is the usual set.
+
+```sh
+printf '%s\n' '0.1 0.1 0.12 0.08' '0.9 0.1 0.93 0.09' '0.9 0.9 0.92 0.94' '0.1 0.9 0.11 0.93' |
+  runuser -u ferroscreen -- /usr/libexec/ferroscreen/ferroscreen-display calibrate
+```
+
+It fits the libinput matrix that moves each touch onto its target (least squares), puts it after the rotation and
+writes the product as the touch `calibrationMatrix` in `rc.xml`; labwc reads it at the next session start. The
+correction alone is saved as `calibration=` in the settings file, so a second run starts from the one in effect, and
+`configure` keeps it while the rotation stays the same and drops it (with a note) when it changes.
+`ferroscreen-display calibrate reset` drops it and keeps the rotation.
+
+Samples it can't use exit with status 65 and change nothing: fewer than three, all on one line, a target outside the
+screen, anything but plain decimal numbers, touches that miss a straight-line fit by more than 5 % of the screen, or a
+fit that would shrink or stretch touch more than five times. Samples come on stdin and never on a command line
+(FS-SR-17), so the "touch the four corners" page (the rest of #21, after its UI criteria) can hand them over as data.
+
+The matrix applies to every touch device labwc sees, not to one panel: a box with two touchscreens can't calibrate
+them apart. A `LIBINPUT_CALIBRATION_MATRIX` udev rule could, but it needs root to write; see `docs/decisions.md`.
+
+**How the files are written:** `configure` and `calibrate` write each file to a new `mktemp` name in the same
+directory, then rename it over the old one, keeping its mode. They refuse an `rc.xml` or settings file that is a
+symlink. The settings file is written first, and put back if `rc.xml` can't be.
 
 ## Getting out of the kiosk
 
@@ -134,3 +163,5 @@ key or mouse bindings, runs `autostart` with `WAYLAND_DISPLAY` set, and takes `X
    and touch lands under the finger in all four corners (#21). Untested so far: if a rotation turns the wrong way,
    the matrices for 90 and 270 swap.
 10. On the touch-only panel the cursor is gone 3 s after the session starts and never comes back on a tap.
+11. On a resistive panel (or a capacitive one with deliberately skewed samples): after `calibrate` and a new session,
+    touch lands on the four targets; after `calibrate reset`, it is back where it was.
