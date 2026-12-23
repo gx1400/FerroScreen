@@ -31,7 +31,8 @@ mouse or keyboard.
   and the "can't reach FerroSpot" page.
 - A screen can sit on the hotspot itself, or on a separate box that shows a FerroSpot or a hub across the LAN.
 
-The concept, requirements (FS-FR, FS-NFR) and design reasons are in
+The requirements (FS-FR, FS-NFR) are in [`docs/requirements.md`](docs/requirements.md) and the decisions in
+[`docs/decisions.md`](docs/decisions.md). The original concept and its research are in
 [#1](https://github.com/gx1400/FerroScreen/issues/1).
 
 ## Status
