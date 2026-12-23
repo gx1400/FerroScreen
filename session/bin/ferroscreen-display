@@ -1,0 +1,156 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Rotation and touch mapping for the kiosk session (#21).
+#
+#   ferroscreen-display configure ROTATE [OUTPUT]
+#       Run by the installer (#17) as the step for its ROTATE setting.
+#       ROTATE is 0, 90, 180 or 270 degrees clockwise. OUTPUT is the
+#       output's name (DSI-1, HDMI-A-1, ...); leave it out on a box with one
+#       output. Rewrites the touch block of rc.xml and saves both values for
+#       `apply`. Safe to run again.
+#   ferroscreen-display apply
+#       Run by labwc's autostart: rotates the output with wlr-randr. labwc
+#       has no rc.xml setting for an output's transform.
+#
+# Why rc.xml as well: labwc doesn't turn touch input with the output. Its
+# docs say to set a libinput calibrationMatrix for touch devices, and the
+# four matrices below are the ones labwc-config(5) lists for each rotation.
+#
+# Files, in FERROSCREEN_LABWC_DIR (default ~/.config/labwc, next to the
+# other labwc files): rc.xml, and ferroscreen-display with the two values.
+# That file is read line by line, never sourced.
+#
+# Exit status: 0 done, 64 bad command line, 78 a setting or file it can't
+# use (nothing is changed then).
+
+set -u
+
+dir=${FERROSCREEN_LABWC_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/labwc}
+rc="$dir/rc.xml"
+settings="$dir/ferroscreen-display"
+begin='<!-- ferroscreen-display:begin -->'
+end='<!-- ferroscreen-display:end -->'
+
+die() {
+  printf 'ferroscreen-display: %s\n' "$1" >&2
+  exit 78
+}
+
+usage() {
+  printf 'usage: ferroscreen-display configure 0|90|180|270 [OUTPUT]\n       ferroscreen-display apply\n' >&2
+  exit 64
+}
+
+check_rotate() {
+  case $1 in
+    0 | 90 | 180 | 270) ;;
+    *) die "the rotation must be 0, 90, 180 or 270 (degrees clockwise), got '$1'" ;;
+  esac
+}
+
+# Output names as the kernel and wlroots give them: DSI-1, HDMI-A-1, ...
+check_output() {
+  case $1 in
+    '') return 0 ;;
+    *[!A-Za-z0-9-]* | -*) die "an output name is letters, digits and '-', like DSI-1 or HDMI-A-1, got '$1'" ;;
+  esac
+  [ ${#1} -le 32 ] || die "the output name '$1' is too long"
+}
+
+# labwc-config(5), TOUCH and LIBINPUT: the matrix for each clockwise turn.
+matrix() {
+  case $1 in
+    90) echo '0 -1 1 1 0 0' ;;
+    180) echo '-1 0 1 0 -1 1' ;;
+    270) echo '0 1 0 -1 0 1' ;;
+  esac
+}
+
+configure() {
+  if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+    die "configure takes a rotation and an optional output name"
+  fi
+  rotate=$1
+  output=${2:-}
+  check_rotate "$rotate"
+  check_output "$output"
+
+  [ -f "$rc" ] || die "no rc.xml at $rc"
+  if [ "$(grep -cxF "  $begin" "$rc")" -ne 1 ] || [ "$(grep -cxF "  $end" "$rc")" -ne 1 ]; then
+    die "$rc must hold the touch block's two marker lines exactly once; copy it from session/labwc/rc.xml again"
+  fi
+
+  block=
+  if [ -n "$output" ]; then
+    block="  <touch deviceName=\"\" mapToOutput=\"$output\" mouseEmulation=\"no\" />"
+  fi
+  if [ "$rotate" != 0 ]; then
+    block="${block:+$block
+}  <libinput>
+    <device category=\"touch\">
+      <calibrationMatrix>$(matrix "$rotate")</calibrationMatrix>
+    </device>
+  </libinput>"
+  fi
+
+  # Write next to the file, keep its mode and owner, then swap it in.
+  tmp="$rc.new.$$"
+  cp -p "$rc" "$tmp" || die "can't write next to $rc"
+  if ! BLOCK=$block awk -v begin="  $begin" -v end="  $end" '
+    $0 == begin { print; if (ENVIRON["BLOCK"] != "") print ENVIRON["BLOCK"]; skip = 1; next }
+    $0 == end { skip = 0 }
+    !skip { print }
+  ' "$rc" > "$tmp" || ! mv -f "$tmp" "$rc"; then
+    rm -f "$tmp"
+    die "can't rewrite $rc"
+  fi
+
+  if ! printf 'rotate=%s\noutput=%s\n' "$rotate" "$output" > "$settings.new.$$" ||
+    ! mv -f "$settings.new.$$" "$settings"; then
+    rm -f "$settings.new.$$"
+    die "can't write $settings"
+  fi
+}
+
+apply() {
+  [ $# -eq 0 ] || usage
+  # No settings file: the installer was never asked to rotate. Nothing to do.
+  [ -f "$settings" ] || exit 0
+
+  rotate=
+  output=
+  n=0
+  while IFS= read -r line; do
+    n=$((n + 1))
+    case $line in
+      rotate=*) rotate=${line#rotate=} ;;
+      output=*) output=${line#output=} ;;
+      *) die "$settings line $n: not rotate= or output=; run 'ferroscreen-display configure' again" ;;
+    esac
+  done < "$settings"
+  check_rotate "$rotate"
+  check_output "$output"
+
+  [ "$rotate" != 0 ] || exit 0
+
+  if [ -z "$output" ]; then
+    # wlr-randr lists each output's name at the start of an unindented line.
+    outputs=$(wlr-randr | awk '/^[^[:space:]]/ { print $1 }')
+    [ "$(printf '%s\n' "$outputs" | grep -c .)" -eq 1 ] ||
+      die "found $(printf '%s\n' "$outputs" | grep -c .) outputs and can't tell which to rotate; set output= with 'ferroscreen-display configure $rotate OUTPUT'"
+    output=$outputs
+    check_output "$output"
+  fi
+
+  exec wlr-randr --output "$output" --transform "$rotate"
+}
+
+[ $# -ge 1 ] || usage
+cmd=$1
+shift
+case $cmd in
+  configure) configure "$@" ;;
+  apply) apply "$@" ;;
+  *) usage ;;
+esac

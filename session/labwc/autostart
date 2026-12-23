@@ -13,4 +13,10 @@
 # bus is around, and a Lite image may have none. Do it here either way.
 systemctl --user import-environment WAYLAND_DISPLAY
 
+# Turn the output if the installer set a rotation (#21); touch follows it
+# through rc.xml. It must come before the browser starts, so the first page
+# is laid out for the final size. A failure is logged and the kiosk starts
+# anyway.
+/usr/libexec/ferroscreen/ferroscreen-display apply
+
 systemctl --user --no-block start ferroscreend.service ferroscreen-kiosk.service

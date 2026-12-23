@@ -64,12 +64,15 @@
   </windowRules>
 
   <!--
-    Touch. With one output, labwc maps the touchscreen to it by itself: the
-    7" DSI panel on rig-pi4 needed no setting. A box with more than one
-    output, or a rotated panel, names the output here; #21 (rotation, touch
-    mapping, calibration) fills this in:
-
-    <touch deviceName="" mapToOutput="DSI-1" />
+    Touch (#21). With one output and no rotation, labwc maps the touchscreen
+    to the screen by itself: the 7" DSI panel on rig-pi4 needed no setting.
+    For a rotated panel, or a box with more than one output, the installer
+    runs `ferroscreen-display configure ROTATE [OUTPUT]`, which writes
+    <touch mapToOutput> and the touch calibrationMatrix between the two
+    marker lines below. Don't edit between them by hand, and keep both
+    lines as they are.
   -->
+  <!-- ferroscreen-display:begin -->
+  <!-- ferroscreen-display:end -->
 
 </labwc_config>
