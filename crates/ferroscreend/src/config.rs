@@ -21,7 +21,15 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:7391";
 /// Where pairing (#24) stores the screen key.
 pub const DEFAULT_KEY_FILE: &str = "/var/lib/ferroscreen/key";
 const MAX_SCREEN_NAME: usize = 64;
-const KNOWN_KEYS: [&str; 4] = ["upstream", "listen", "screen_name", "key_file"];
+const MAX_DEVICE_NAME: usize = 64;
+const KNOWN_KEYS: [&str; 6] = [
+    "upstream",
+    "listen",
+    "screen_name",
+    "key_file",
+    "backlight_device",
+    "output",
+];
 
 /// A validated configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +41,10 @@ pub struct Config {
     pub screen_name: Option<String>,
     /// Absolute path of the screen key file.
     pub key_file: PathBuf,
+    /// A device under `/sys/class/backlight`, for boxes with more than one.
+    pub backlight_device: Option<String>,
+    /// The output `wlopm` blanks where there's no backlight; all when unset.
+    pub output: Option<String>,
 }
 
 /// One problem in the config file, with its line where known.
@@ -119,12 +131,18 @@ pub fn parse(src: &str) -> Result<Config, Vec<ConfigError>> {
         Some(v) => check(src, v, &mut errors, validate_key_file),
     };
 
+    let backlight_device =
+        get("backlight_device").and_then(|v| check(src, v, &mut errors, validate_backlight));
+    let output = get("output").and_then(|v| check(src, v, &mut errors, validate_output));
+
     match (upstream, listen, key_file) {
         (Some(upstream), Some(listen), Some(key_file)) if errors.is_empty() => Ok(Config {
             upstream,
             listen,
             screen_name,
             key_file,
+            backlight_device,
+            output,
         }),
         _ => {
             errors.sort_by_key(|e| e.line);
@@ -306,6 +324,36 @@ fn validate_screen_name(s: &str) -> Result<String, String> {
         ));
     }
     Ok(n.to_owned())
+}
+
+/// A plain device or output name: it becomes a path part under
+/// `/sys/class/backlight` or an argument to `wlopm`, so no `/`, no leading
+/// `.` (no `..`) and no leading `-` (not an option).
+fn is_device_name(s: &str) -> bool {
+    (1..=MAX_DEVICE_NAME).contains(&s.len())
+        && !s.starts_with(['.', '-'])
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
+}
+
+fn validate_backlight(s: &str) -> Result<String, String> {
+    if !is_device_name(s) {
+        return Err(format!(
+            "`backlight_device` must be a name under /sys/class/backlight: 1 to {MAX_DEVICE_NAME} \
+             letters, digits, `-`, `_`, `.` or `:`"
+        ));
+    }
+    Ok(s.to_owned())
+}
+
+fn validate_output(s: &str) -> Result<String, String> {
+    if s != "*" && !is_device_name(s) {
+        return Err(format!(
+            "`output` must be `*` or an output name such as HDMI-A-1: 1 to {MAX_DEVICE_NAME} \
+             letters, digits, `-`, `_`, `.` or `:`"
+        ));
+    }
+    Ok(s.to_owned())
 }
 
 fn validate_key_file(s: &str) -> Result<PathBuf, String> {
@@ -507,6 +555,32 @@ mod tests {
         ] {
             assert_eq!(validate_upstream(good), Ok(out.into()));
         }
+    }
+
+    #[test]
+    fn display_names_are_plain_names() {
+        let up = "upstream = \"http://a\"\n";
+        let c = parse(&format!(
+            "{up}backlight_device = \"10-0045\"\noutput = \"HDMI-A-1\"\n"
+        ));
+        let c = c.unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(c.backlight_device.as_deref(), Some("10-0045"));
+        assert_eq!(c.output.as_deref(), Some("HDMI-A-1"));
+        let c = parse(&format!("{up}output = \"*\"\n")).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!((c.backlight_device, c.output.as_deref()), (None, Some("*")));
+        let long = "a".repeat(65);
+        for bad in ["..", "../x", "a/b", "-x", "", "a b", "é", long.as_str()] {
+            let e = errs(&format!(
+                "{up}backlight_device = \"{bad}\"\noutput = \"{bad}\"\n"
+            ));
+            assert_eq!(e.len(), 2, "{bad}: {e:?}");
+            assert!(
+                e[0].starts_with("line 2: `backlight_device` must be"),
+                "{e:?}"
+            );
+            assert!(e[1].starts_with("line 3: `output` must be"), "{e:?}");
+        }
+        assert_eq!(errs(&format!("{up}backlight_device = \"*\"\n")).len(), 1);
     }
 
     #[test]
