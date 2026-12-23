@@ -163,6 +163,21 @@ skewed_samples() {
     '0.9 0.9 0.9444444 0.9444444' '0.1 0.9 0.0555556 0.9444444'
 }
 
+# The same targets on a panel that needs C = "0.9 0 0.02 0 0.8 0.1": scaled
+# differently on each axis and off centre, so C doesn't commute with a
+# rotation and the order of a product shows in the numbers.
+asymmetric_samples() {
+  printf '%s\n' '0.1 0.1 0.0888889 0' '0.9 0.1 0.9777778 0' \
+    '0.9 0.9 0.9777778 1' '0.1 0.9 0.0888889 1'
+}
+
+# With C in effect, touch still misses by D = "1.05 0.05 -0.03 0 0.95 0.04"
+# (a shear, so D and C don't commute either).
+asymmetric_again_samples() {
+  printf '%s\n' '0.1 0.1 0.1208020 0.0631579' '0.9 0.1 0.8827068 0.0631579' \
+    '0.9 0.9 0.8426065 0.9052632' '0.1 0.9 0.0807018 0.9052632'
+}
+
 # Touch lands exactly on the targets.
 exact_samples() {
   printf '%s\n' '0.1 0.1 0.1 0.1' '0.9 0.1 0.9 0.1' '0.9 0.9 0.9 0.9' '0.1 0.9 0.1 0.9'
@@ -190,6 +205,24 @@ calibration() {
   [[ "$(touch_block)" == *'mapToOutput="DSI-1"'* ]]
   [ "$(grep -c '<calibrationMatrix>' "$rc")" -eq 1 ]
   well_formed
+}
+
+@test "calibrate multiplies C x R, not R x C" {
+  "$display" configure 90 DSI-1
+  run "$display" calibrate < <(asymmetric_samples)
+  [ "$status" -eq 0 ]
+  [ "$(calibration)" = '0.900000 0.000000 0.020000 0.000000 0.800000 0.100000' ]
+  # C x R(90). R x C would give 0 -0.8 0.9 / 0.9 0 0.02.
+  [[ "$(touch_block)" == *'<calibrationMatrix>0.000000 -0.900000 0.920000 0.800000 0.000000 0.100000</calibrationMatrix>'* ]]
+}
+
+@test "calibrate again multiplies D x C, not C x D" {
+  "$display" calibrate < <(asymmetric_samples)
+  run "$display" calibrate < <(asymmetric_again_samples)
+  [ "$status" -eq 0 ]
+  # C x D would give 0.945 0.045 -0.007 / 0 0.76 0.132.
+  [ "$(calibration)" = '0.945000 0.040000 -0.004000 0.000000 0.760000 0.135000' ]
+  [[ "$(touch_block)" == *'<calibrationMatrix>0.945000 0.040000 -0.004000 0.000000 0.760000 0.135000</calibrationMatrix>'* ]]
 }
 
 @test "calibrate fits a panel with a mirrored axis" {
@@ -268,6 +301,39 @@ calibration() {
   [[ "$output" == *"runuser -u ferroscreen -- /usr/libexec/ferroscreen/ferroscreen-display calibrate"* ]]
   cmp "$rc" "$BATS_TEST_TMPDIR/before"
   [ ! -e "$settings" ]
+}
+
+# Swap in an mv that fails only when it would replace rc.xml, so save()
+# writes the settings file and then can't write rc.xml.
+fail_rc_mv() {
+  real_mv=$(command -v mv)
+  # shellcheck disable=SC2016 # $last and $@ belong to the stub
+  printf '#!/bin/sh\nfor last; do :; done\ncase $last in */rc.xml) exit 1 ;; esac\nexec %s "$@"\n' \
+    "$real_mv" > "$bin/mv"
+  chmod +x "$bin/mv"
+}
+
+@test "calibrate puts the old settings back when rc.xml can't be written" {
+  "$display" configure 90 DSI-1
+  cp "$rc" "$BATS_TEST_TMPDIR/before"
+  cp "$settings" "$BATS_TEST_TMPDIR/settings-before"
+  fail_rc_mv
+  run "$display" calibrate < <(asymmetric_samples)
+  [ "$status" -eq 78 ]
+  [[ "$output" == *"can't rewrite"* ]]
+  cmp "$rc" "$BATS_TEST_TMPDIR/before"
+  cmp "$settings" "$BATS_TEST_TMPDIR/settings-before"
+  [ -z "$(find "$FERROSCREEN_LABWC_DIR" -name '.ferroscreen-display.*')" ]
+}
+
+@test "a first configure leaves no settings file when rc.xml can't be written" {
+  cp "$rc" "$BATS_TEST_TMPDIR/before"
+  fail_rc_mv
+  run "$display" configure 90 DSI-1
+  [ "$status" -eq 78 ]
+  cmp "$rc" "$BATS_TEST_TMPDIR/before"
+  [ ! -e "$settings" ]
+  [ -z "$(find "$FERROSCREEN_LABWC_DIR" -name '.ferroscreen-display.*')" ]
 }
 
 @test "apply reads a settings file with a calibration" {
