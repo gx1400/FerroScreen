@@ -28,6 +28,10 @@ fi
 printf '%s\n' "$*" >> "$CALLS"
 EOF
   chmod +x "$bin/wlr-randr"
+  # configure refuses euid 0. An id stub makes every test run as a plain
+  # user, whoever runs bats (a container runs it as root).
+  printf '#!/bin/sh\necho 1000\n' > "$bin/id"
+  chmod +x "$bin/id"
   PATH="$bin:$PATH"
 }
 
@@ -116,6 +120,19 @@ EOF
   [ "$status" -eq 78 ]
   [[ "$output" == *"rc.xml"* ]]
   [ ! -e "$settings" ]
+}
+
+@test "configure refuses to run as root, and changes nothing" {
+  # Swap the id stub for one that reports euid 0.
+  printf '#!/bin/sh\necho 0\n' > "$bin/id"
+  chmod +x "$bin/id"
+  cp "$rc" "$BATS_TEST_TMPDIR/before"
+  run "$display" configure 90 DSI-1
+  [ "$status" -eq 78 ]
+  [[ "$output" == *"runuser -u ferroscreen -- /usr/libexec/ferroscreen/ferroscreen-display configure 90 DSI-1"* ]]
+  cmp "$rc" "$BATS_TEST_TMPDIR/before"
+  [ ! -e "$settings" ]
+  [ -z "$(find "$FERROSCREEN_LABWC_DIR" -name '*.new.*')" ]
 }
 
 @test "apply without settings does nothing" {

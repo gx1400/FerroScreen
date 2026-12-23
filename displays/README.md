@@ -31,7 +31,7 @@ correct a panel whose touch is mirrored before labwc sees it.
   | `invy` | Inverts the touch Y axis (up/down) |
   | `swapxy` | Swaps the touch X and Y axes |
 
-  The options default to on when present; `=0` turns one off. Use them only when touch is wrong with no rotation set
+  Use them only when touch is wrong with no rotation set
   (for example a panel mounted upside down in its case): with them and a `ROTATE` setting together, the correction
   is applied twice.
 

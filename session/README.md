@@ -70,11 +70,14 @@ With a setting it can't use, the launcher exits with status 78 and a line in the
 Most panels need nothing here: with one output and no rotation, labwc maps touch to the screen by itself (the 7" DSI
 panel on rig-pi4 needed no setting). For a panel mounted another way, or a box with more than one output, the installer
 ([#17](https://github.com/gx1400/FerroScreen/issues/17)) takes `ROTATE=0|90|180|270` (degrees clockwise) and an
-optional output name, and runs, as the kiosk user or as root on the user's files:
+optional output name, and runs, as the kiosk user:
 
 ```sh
-/usr/libexec/ferroscreen/ferroscreen-display configure 90 DSI-1
+runuser -u ferroscreen -- /usr/libexec/ferroscreen/ferroscreen-display configure 90 DSI-1
 ```
+
+`configure` refuses to run as root (exit 78): it writes inside the kiosk user's own directory, where a root write could
+be redirected through a link that user planted.
 
 That writes two things into `~ferroscreen/.config/labwc/`, and is safe to run again with other values:
 

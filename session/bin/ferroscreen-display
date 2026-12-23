@@ -8,7 +8,11 @@
 #       ROTATE is 0, 90, 180 or 270 degrees clockwise. OUTPUT is the
 #       output's name (DSI-1, HDMI-A-1, ...); leave it out on a box with one
 #       output. Rewrites the touch block of rc.xml and saves both values for
-#       `apply`. Safe to run again.
+#       `apply`. Safe to run again. Run it as the kiosk user, never as root:
+#       the files are in that user's own directory, and a root write there
+#       could be redirected through a link the user planted. It refuses
+#       euid 0; the installer runs it with
+#         runuser -u ferroscreen -- /usr/libexec/ferroscreen/ferroscreen-display configure ...
 #   ferroscreen-display apply
 #       Run by labwc's autostart: rotates the output with wlr-randr. labwc
 #       has no rc.xml setting for an output's transform.
@@ -70,6 +74,11 @@ matrix() {
 configure() {
   if [ $# -lt 1 ] || [ $# -gt 2 ]; then
     die "configure takes a rotation and an optional output name"
+  fi
+  # The temp names below are predictable and the writes follow links, which
+  # is fine for the kiosk user on its own files and unsafe for root there.
+  if [ "$(id -u)" = 0 ]; then
+    die "configure must run as the kiosk user, not root: runuser -u ferroscreen -- /usr/libexec/ferroscreen/ferroscreen-display configure $*"
   fi
   rotate=$1
   output=${2:-}
