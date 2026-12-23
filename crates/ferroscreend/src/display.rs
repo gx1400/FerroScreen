@@ -154,6 +154,26 @@ impl SysfsBacklight {
     fn last(&self) -> std::sync::MutexGuard<'_, Option<(u8, u32)>> {
         self.last.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn read(&self, file: &str) -> io::Result<u32> {
+        read_u32(&self.dir.join(file)).map_err(|e| file_error(&self.name, file, &e))
+    }
+
+    fn write(&self, file: &str, value: u32) -> io::Result<()> {
+        std::fs::write(self.dir.join(file), value.to_string())
+            .map_err(|e| file_error(&self.name, file, &e))
+    }
+}
+
+/// Names the device and file, as `open` does; a refused write says what
+/// usually grants it (FS-NFR-6).
+fn file_error(name: &str, file: &str, e: &io::Error) -> io::Error {
+    let hint = if e.kind() == io::ErrorKind::PermissionDenied {
+        " (is the udev rule installed and is the user in `video`?)"
+    } else {
+        ""
+    };
+    io::Error::new(e.kind(), format!("backlight `{name}` {file}: {e}{hint}"))
 }
 
 impl Screen for SysfsBacklight {
@@ -169,7 +189,7 @@ impl Screen for SysfsBacklight {
     }
 
     fn brightness(&self) -> io::Result<u8> {
-        let raw = read_u32(&self.dir.join("brightness"))?;
+        let raw = self.read("brightness")?;
         Ok(match *self.last() {
             Some((p, r)) if r == raw => p,
             _ => to_percent(raw, self.max),
@@ -179,18 +199,17 @@ impl Screen for SysfsBacklight {
     fn set_brightness(&self, percent: u8) -> io::Result<()> {
         check_percent(percent)?;
         let raw = to_raw(percent, self.max);
-        std::fs::write(self.dir.join("brightness"), raw.to_string())?;
+        self.write("brightness", raw)?;
         *self.last() = Some((percent, raw));
         Ok(())
     }
 
     fn is_on(&self) -> io::Result<bool> {
-        Ok(read_u32(&self.dir.join("bl_power"))? == BL_ON)
+        Ok(self.read("bl_power")? == BL_ON)
     }
 
     fn set_on(&self, on: bool) -> io::Result<()> {
-        let v = if on { BL_ON } else { BL_OFF };
-        std::fs::write(self.dir.join("bl_power"), v.to_string())
+        self.write("bl_power", if on { BL_ON } else { BL_OFF })
     }
 }
 
@@ -478,6 +497,52 @@ mod tests {
             "{}",
             state(&b)
         );
+    }
+
+    #[test]
+    fn a_refused_write_names_the_file_and_keeps_the_last_value() {
+        // A directory in place of each file refuses the write even for
+        // root, which ignores mode bits (CI may run as root).
+        let d = fake_sysfs(&[("10-0045", "raw", "31")]);
+        let b = ok(SysfsBacklight::open(d.path(), "10-0045"));
+        for file in ["brightness", "bl_power"] {
+            let path = d.path().join("10-0045").join(file);
+            ok(std::fs::remove_file(&path));
+            ok(std::fs::create_dir(&path));
+        }
+        let e = b.set_brightness(2).err().map(|e| e.to_string());
+        assert!(
+            e.as_deref()
+                .is_some_and(|e| e.starts_with("backlight `10-0045` brightness: ")),
+            "{e:?}"
+        );
+        let e = b.set_on(false).err().map(|e| e.to_string());
+        assert!(
+            e.as_deref()
+                .is_some_and(|e| e.starts_with("backlight `10-0045` bl_power: ")),
+            "{e:?}"
+        );
+        // Raw 1 is 17 % on this curve; a cache updated by the refused 2 %
+        // write would read it back as 2.
+        let path = d.path().join("10-0045/brightness");
+        ok(std::fs::remove_dir(&path));
+        ok(std::fs::write(&path, "1\n"));
+        assert_eq!(ok(b.brightness()), 17);
+    }
+
+    #[test]
+    fn a_permission_error_points_at_the_udev_rule() {
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        let e = file_error("10-0045", "brightness", &denied);
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        let text = e.to_string();
+        assert!(
+            text.starts_with("backlight `10-0045` brightness: "),
+            "{text}"
+        );
+        assert!(text.ends_with("udev rule installed and is the user in `video`?)"));
+        let other = file_error("a", "bl_power", &io::Error::from(io::ErrorKind::NotFound));
+        assert!(!other.to_string().contains("udev"), "{other}");
     }
 
     #[test]
