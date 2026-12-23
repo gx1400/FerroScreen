@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The kiosk browser as a user unit of the kiosk user (#14). Install to
+# /etc/systemd/user/ (or ~/.config/systemd/user/). Don't enable it: labwc's
+# autostart starts it once the compositor is up (session/labwc/autostart).
+
+[Unit]
+Description=FerroScreen kiosk browser (Chromium on ferroscreend's /screen)
+Documentation=https://github.com/gx1400/FerroScreen
+# Wants, not Requires: when the helper restarts, the page reconnects by
+# itself (FS-NFR-8), so the browser doesn't have to restart with it.
+Wants=ferroscreend.service
+After=ferroscreend.service
+# Never give up restarting the browser, however often it dies.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+# Resets Chromium's exit state, waits for the helper, then becomes Chromium.
+# Its flags and settings are in that script.
+ExecStart=/usr/libexec/ferroscreen/ferroscreen-kiosk
+Restart=always
+RestartSec=2
+# 78 = the launcher refused its settings (a URL that isn't the loopback
+# helper). A restart can't fix that; the journal says what is wrong.
+RestartPreventExitStatus=78
+TimeoutStopSec=10
+
+# No sandboxing options here: Chromium runs its own sandbox, which needs to
+# create user namespaces.

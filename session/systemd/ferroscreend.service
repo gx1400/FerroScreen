@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # ferroscreend as a user unit of the kiosk user (#9). Install to
-# ~/.config/systemd/user/ (or /etc/systemd/user/) and enable with
-# `systemctl --user enable --now ferroscreend`.
+# /etc/systemd/user/ (or ~/.config/systemd/user/). Don't enable it: labwc's
+# autostart starts it once the compositor is up (session/labwc/autostart,
+# #14), so that it has WAYLAND_DISPLAY for blanking the screen.
 #
 # The sandboxing below needs unprivileged user namespaces in a user unit
 # (on by default on Debian/Pi OS Trixie).
@@ -39,5 +40,4 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 UMask=0077
 
-[Install]
-WantedBy=default.target
+# No [Install] section on purpose: see the top of this file.
