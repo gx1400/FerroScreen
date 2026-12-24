@@ -11,11 +11,12 @@ pub mod proxy;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::future::Future;
+use std::future::{Future, IntoFuture as _};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::routing::get;
@@ -24,7 +25,7 @@ use tokio::net::TcpListener;
 use crate::config::Config;
 use crate::display::Screen;
 use crate::key::KeySource;
-use crate::proxy::Proxy;
+use crate::proxy::{Limits, Proxy};
 
 /// Where display backends are looked for: the backlight class dir, and
 /// `PATH` for `wlopm`. Tests point both at fakes.
@@ -181,7 +182,11 @@ pub fn router(own: SocketAddr, proxy: Arc<Proxy>) -> Router {
         .layer(axum::middleware::from_fn_with_state(own, gate::layer))
 }
 
-/// Serves until `shutdown` resolves.
+/// How long open requests get to finish after `shutdown`. An event stream
+/// never ends by itself, so without this a stop would wait on it for good.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+/// Serves until `shutdown` resolves, then for at most [`SHUTDOWN_GRACE`].
 pub async fn serve(
     listener: TcpListener,
     proxy: Arc<Proxy>,
@@ -190,9 +195,19 @@ pub async fn serve(
     // The gate needs the peer address, so the service is made per connection.
     let app = router(listener.local_addr()?, proxy);
     let app = app.into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
+    let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        shutdown.await;
+        let _ = stopping.send(());
+    });
+    let grace = async {
+        let _ = stopped.await;
+        tokio::time::sleep(SHUTDOWN_GRACE).await;
+    };
+    tokio::select! {
+        done = server.into_future() => done,
+        () = grace => Ok(()),
+    }
 }
 
 /// Runs the daemon with a validated config until SIGTERM or SIGINT.
@@ -211,7 +226,7 @@ pub async fn run(
     let msg = format!("display backend=\"{}\"", host.report(&config));
     tracing::info!("{msg}");
     let key = KeySource::select(&config.key_file, credentials_dir);
-    let proxy = Proxy::new(&config.upstream, key);
+    let proxy = Proxy::new(&config.upstream, key, Limits::default());
     if proxy.needs_tls() {
         tracing::warn!("an https upstream can't be reached yet: requests get 502");
     }
@@ -271,7 +286,7 @@ mod tests {
             .and_then(|l| l.local_addr())
             .unwrap_or_else(|e| panic!("{e}"));
         let key = KeySource::File("/nonexistent/key".into());
-        Proxy::new(&format!("http://{free}"), key)
+        Proxy::new(&format!("http://{free}"), key, Limits::default())
     }
 
     #[tokio::test]

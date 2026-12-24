@@ -10,20 +10,26 @@
 //!   here follows a redirect: a `3xx` goes back as it is (FS-SR-3).
 //! - No `CONNECT`, no protocol upgrade, hop-by-hop headers removed both ways.
 //! - Bodies are streamed, never collected, so the event stream passes through
-//!   as it arrives.
+//!   as it arrives. Sizes, counts and times are bounded by [`Limits`]
+//!   (FS-SR-11).
 //! - An error is a fixed `FerroScreen` body, and a log line holds the method,
 //!   the path and the reason only (FS-SR-12).
 
+use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
+use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::gate;
 use crate::key::KeySource;
@@ -63,13 +69,58 @@ const NOT_SENT_UP: [&str; 7] = [
 /// Response headers that never reach the browser.
 const NOT_SENT_DOWN: [&str; 2] = ["set-cookie", "set-cookie2"];
 
+/// The bounds on what the page can hold open or queue (FS-SR-11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Connecting to the upstream.
+    pub connect: Duration,
+    /// From sending the request to the answer's status and headers.
+    pub headers: Duration,
+    /// Between two pieces of an answer's body.
+    pub idle: Duration,
+    /// A whole answer's body, except the event stream's.
+    pub total: Duration,
+    /// Between two pieces of the event stream. `FerroSpot` sends a heartbeat
+    /// every 5 s, so a quiet stream is a dead one and the page reconnects.
+    pub stream_idle: Duration,
+    /// Request body, in bytes.
+    pub body: usize,
+    /// The read buffer for the answer's status line and headers, in bytes.
+    /// hyper refuses a head once the buffer is full without holding all of
+    /// it, so a head somewhat over this can still pass.
+    pub head: usize,
+    /// Requests being forwarded at once, event streams included.
+    pub in_flight: usize,
+    /// Event streams open at once.
+    pub streams: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(5),
+            headers: Duration::from_secs(30),
+            idle: Duration::from_secs(30),
+            total: Duration::from_secs(300),
+            stream_idle: Duration::from_secs(60),
+            body: 1024 * 1024,
+            head: 64 * 1024,
+            in_flight: 32,
+            streams: 4,
+        }
+    }
+}
+
 /// Why a request that passed the gate got no answer from the upstream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     Local,
     NotForwarded,
+    TooLarge,
+    Busy,
     NoTls,
     Unreachable,
+    Timeout,
     BadAnswer,
 }
 
@@ -83,6 +134,9 @@ impl Failure {
         let parts = match self {
             Self::Local => (S::NOT_FOUND, "not_found", "FerroScreen has no such page."),
             Self::NotForwarded => (S::NOT_IMPLEMENTED, "not_forwarded", "FerroScreen forwards plain requests only."),
+            Self::TooLarge => (S::PAYLOAD_TOO_LARGE, "body_too_large", "The request is too large for a screen."),
+            Self::Busy => (S::SERVICE_UNAVAILABLE, "too_busy", "FerroScreen has too many requests open."),
+            Self::Timeout => (S::GATEWAY_TIMEOUT, "upstream_timeout", "FerroSpot took too long to answer."),
             Self::NoTls => (S::BAD_GATEWAY, "upstream_https", "FerroScreen can't reach an https FerroSpot yet."),
             Self::Unreachable => (S::BAD_GATEWAY, "upstream_unreachable", "FerroScreen can't reach FerroSpot."),
             Self::BadAnswer => (S::BAD_GATEWAY, "upstream_bad_answer", "FerroSpot's answer couldn't be passed on."),
@@ -131,15 +185,23 @@ impl Upstream {
 pub struct Proxy {
     upstream: Upstream,
     key: KeySource,
+    limits: Limits,
+    in_flight: Arc<Semaphore>,
+    streams: Arc<Semaphore>,
 }
 
 impl Proxy {
     /// `upstream` is the config's validated URL. The key is read from `key`
     /// for each request, so a screen paired later (#24) needs no restart.
     #[must_use]
-    pub fn new(upstream: &str, key: KeySource) -> Arc<Self> {
-        let upstream = Upstream::parse(upstream);
-        Arc::new(Self { upstream, key })
+    pub fn new(upstream: &str, key: KeySource, limits: Limits) -> Arc<Self> {
+        Arc::new(Self {
+            upstream: Upstream::parse(upstream),
+            key,
+            limits,
+            in_flight: Arc::new(Semaphore::new(limits.in_flight)),
+            streams: Arc::new(Semaphore::new(limits.streams)),
+        })
     }
 
     /// Whether the upstream is `https`, which this part can't reach yet.
@@ -162,11 +224,20 @@ impl Proxy {
         if self.upstream.https {
             return Err(Failure::NoTls);
         }
+        let declared = parts.headers.get(header::CONTENT_LENGTH);
+        let declared = declared.and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+        if declared.is_some_and(|n| n > self.limits.body) {
+            return Err(Failure::TooLarge);
+        }
+        // Nothing queues: over the bound is an error at once.
+        let Ok(slot) = Arc::clone(&self.in_flight).try_acquire_owned() else {
+            return Err(Failure::Busy);
+        };
 
         // The path the gate matched, with the query as it came.
         let sent = parts.uri.path_and_query().map_or(path, |p| p.as_str());
         let target = format!("{}{sent}", self.upstream.base);
-        let mut out = hyper::Request::new(body);
+        let mut out = hyper::Request::new(Limited::new(body, self.limits.body));
         *out.uri_mut() = target.parse().map_err(|_| Failure::BadAnswer)?;
         *out.method_mut() = parts.method;
         let mut headers = parts.headers;
@@ -184,7 +255,8 @@ impl Proxy {
         }
         *out.headers_mut() = headers;
 
-        let (mut head, body) = self.send(out).await?.into_parts();
+        let answer = timeout(self.limits.headers, self.send(out)).await;
+        let (mut head, body) = answer.map_err(|_| Failure::Timeout)??.into_parts();
         if head.status.is_informational() {
             return Err(Failure::BadAnswer);
         }
@@ -192,8 +264,28 @@ impl Proxy {
         for name in NOT_SENT_DOWN {
             head.headers.remove(name);
         }
+        let kind = head.headers.get(header::CONTENT_TYPE);
+        let kind = kind.and_then(|v| v.to_str().ok()).unwrap_or_default();
+        let kind = kind.trim_start().to_ascii_lowercase();
+        let (stream_slot, idle, deadline) = if kind.starts_with("text/event-stream") {
+            let Ok(slot) = Arc::clone(&self.streams).try_acquire_owned() else {
+                return Err(Failure::Busy);
+            };
+            (Some(slot), self.limits.stream_idle, None)
+        } else {
+            let deadline = Instant::now() + self.limits.total;
+            (None, self.limits.idle, Some(deadline))
+        };
+        let relay = Relay {
+            body,
+            idle,
+            deadline,
+            done: false,
+            _slots: (slot, stream_slot),
+        };
         // Passed on piece by piece as it arrives, never collected.
-        let mut response = Response::new(Body::new(body));
+        let body = Body::from_stream(futures_util::stream::unfold(relay, Relay::next));
+        let mut response = Response::new(body);
         *response.status_mut() = head.status;
         *response.headers_mut() = head.headers;
         Ok(response)
@@ -202,18 +294,74 @@ impl Proxy {
     /// One new connection to the configured host and port, and one request on
     /// it. There is no pool, so the key can't ride a connection to anywhere
     /// else.
-    async fn send(&self, request: hyper::Request<Body>) -> Result<Answer, Failure> {
-        let stream = TcpStream::connect(&self.upstream.connect).await;
+    async fn send(&self, request: hyper::Request<Limited<Body>>) -> Result<Answer, Failure> {
+        let connecting = TcpStream::connect(&self.upstream.connect);
+        let stream = timeout(self.limits.connect, connecting).await;
+        let stream = stream.map_err(|_| Failure::Timeout)?;
         let stream = stream.map_err(|_| Failure::Unreachable)?;
         let _ = stream.set_nodelay(true);
         let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+            .max_buf_size(self.limits.head)
             .handshake(TokioIo::new(stream))
             .await
             .map_err(|_| Failure::BadAnswer)?;
         // Ends when the answer's body is finished or dropped.
         tokio::spawn(connection);
         let sent = sender.send_request(request).await;
-        sent.map_err(|_| Failure::BadAnswer)
+        let failure = |e| {
+            if too_large(&e) {
+                Failure::TooLarge
+            } else {
+                Failure::BadAnswer
+            }
+        };
+        sent.map_err(failure)
+    }
+}
+
+/// Whether the request body went over [`Limits::body`] while streaming.
+fn too_large(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(e) = current {
+        if e.is::<LengthLimitError>() {
+            return true;
+        }
+        current = e.source();
+    }
+    false
+}
+
+/// Passes an answer's body on piece by piece, under its time limits. It
+/// holds the request's slots until the body ends or the browser goes away.
+struct Relay {
+    body: Incoming,
+    idle: Duration,
+    deadline: Option<Instant>,
+    done: bool,
+    _slots: (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
+}
+
+impl Relay {
+    async fn next(mut self) -> Option<(io::Result<Bytes>, Self)> {
+        while !self.done {
+            let wait = Instant::now() + self.idle;
+            let wait = self.deadline.map_or(wait, |d| d.min(wait));
+            let piece = match timeout_at(wait, self.body.frame()).await {
+                Ok(None) => break,
+                Ok(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) => Ok(data),
+                    // Trailers are not passed on.
+                    Err(_) => continue,
+                },
+                // The connection to the browser is cut, so it sees a failed
+                // load and not a short body that looks whole.
+                Ok(Some(Err(_))) => Err(io::Error::other("upstream body failed")),
+                Err(_) => Err(io::ErrorKind::TimedOut.into()),
+            };
+            self.done = piece.is_err();
+            return Some((piece, self));
+        }
+        None
     }
 }
 

@@ -106,8 +106,23 @@ Nothing FerroSpot would accept (FS-SR-2, FS-SR-9).
   them. The helper adds none: FerroSpot sees the helper as the client.
 - The helper can't stop FerroSpot from repeating the key in a body. It sends the key only to the configured upstream.
 
-Sizes, counts and times aren't bounded yet: that is the next part of
-[#10](https://github.com/gx1400/FerroScreen/issues/10) (FS-SR-11).
+### Bounds
+
+Hitting a bound gives an error at once; nothing queues (FS-SR-11). The values are fixed in code (`proxy::Limits`).
+
+| Bound | Value | When hit |
+|---|---|---|
+| Request body | 1 MiB | `413` |
+| Requests being forwarded at once | 32 | `503` |
+| Event streams open at once | 4 | `503` |
+| Connecting to the upstream | 5 s | `504` |
+| Until the answer's status and headers | 30 s | `504` |
+| The answer's status line and headers | about 64 KiB: the size of the read buffer, so a head somewhat over it can still pass | `502` |
+| Between two pieces of a body | 30 s | the answer is cut off |
+| A whole body, except the event stream | 5 min | the answer is cut off |
+| Between two pieces of the event stream | 60 s | the stream is cut off, and the page connects again |
+
+FerroSpot sends a heartbeat on the stream every 5 s. When the helper stops, open requests get one second to finish.
 
 ### Errors
 
@@ -117,10 +132,13 @@ The same JSON body as a refusal, with fixed text. Page loads get these too until
 | Answer | `error` | Meaning |
 |---|---|---|
 | `404` | `not_found` | A `/_ferroscreen` path the helper doesn't have |
+| `413` | `body_too_large` | The request body is over the bound |
 | `501` | `not_forwarded` | `CONNECT`, or a request with `Upgrade` |
 | `502` | `upstream_https` | The upstream is `https` |
 | `502` | `upstream_unreachable` | The connection was refused or the name didn't resolve |
-| `502` | `upstream_bad_answer` | The answer wasn't HTTP, or it tried to switch protocols |
+| `502` | `upstream_bad_answer` | The answer wasn't HTTP, its headers were over the bound, or it tried to switch protocols |
+| `503` | `too_busy` | Too many requests or event streams are open |
+| `504` | `upstream_timeout` | Connecting or the answer's headers took too long |
 
 A failed request is logged with its method, path and `error`, never the query, a header or a body (FS-SR-12): at
 `warn` for a `5xx`, at `debug` otherwise.
