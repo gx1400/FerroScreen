@@ -58,6 +58,7 @@ pub enum ApiError {
     TooLarge,
     NotFound,
     NotAvailable,
+    ScreenOffRefused,
     Busy,
     Backend,
 }
@@ -66,7 +67,9 @@ impl ApiError {
     #[must_use]
     pub fn status(self) -> StatusCode {
         match self {
-            Self::OriginRequired | Self::HeaderRequired => StatusCode::FORBIDDEN,
+            Self::OriginRequired | Self::HeaderRequired | Self::ScreenOffRefused => {
+                StatusCode::FORBIDDEN
+            }
             Self::BadRequest => StatusCode::BAD_REQUEST,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::NotFound | Self::NotAvailable => StatusCode::NOT_FOUND,
@@ -85,6 +88,7 @@ impl ApiError {
             Self::TooLarge => "too_large",
             Self::NotFound => "not_found",
             Self::NotAvailable => "not_available",
+            Self::ScreenOffRefused => "screen_off_refused",
             Self::Busy => "busy",
             Self::Backend => "backend_failed",
         }
@@ -98,6 +102,7 @@ impl ApiError {
             Self::TooLarge => "The body is too large.",
             Self::NotFound => "FerroScreen has nothing at this address.",
             Self::NotAvailable => "This screen has no such control.",
+            Self::ScreenOffRefused => "The page can't turn the screen off yet.",
             Self::Busy => "The screen is still handling the last request.",
             Self::Backend => "The screen didn't take the change. See the FerroScreen log.",
         }
@@ -273,7 +278,9 @@ async fn info(State(api): State<LocalApi>) -> Response {
         "key": null,
         "capabilities": {
             "backlight": caps.is_some_and(|c| c.brightness),
-            "dpms": caps.is_some_and(|c| c.power),
+            // `false` on every box while `PUT screen` refuses `off`, so the
+            // page shows no button that can only fail. #19 reports the backend.
+            "dpms": false,
             "night": true,
             "pin": false,
             "host": false,
@@ -318,10 +325,18 @@ async fn screen(State(api): State<LocalApi>) -> Result<Response, ApiError> {
     api.display(|s| s.is_on()).await.map(screen_reply)
 }
 
+/// Turns the screen on. `off` is refused before the display is touched:
+/// nothing in the helper wakes a blanked screen on a touch or a key until
+/// #19, and the page must not be able to darken it for good (FS-SR-14).
+/// #19 lifts the refusal in the change that adds the wake.
 async fn set_screen(State(api): State<LocalApi>, request: Request) -> Result<Response, ApiError> {
-    let on = matches!(body::<ScreenBody>(request).await?.state, Power::On);
-    let done = api.display(move |s| s.set_on(on).and_then(|()| s.is_on()));
-    done.await.map(screen_reply)
+    match body::<ScreenBody>(request).await?.state {
+        Power::Off => Err(ApiError::ScreenOffRefused),
+        Power::On => {
+            let done = api.display(|s| s.set_on(true).and_then(|()| s.is_on()));
+            done.await.map(screen_reply)
+        }
+    }
 }
 
 fn backlight_reply(percent: u8) -> Response {
@@ -378,11 +393,14 @@ mod tests {
     const AUTO: &str = r#"200 {"active":false,"mode":"auto"}"#;
     const ON: &str = r#"200 {"active":true,"mode":"on"}"#;
     #[rustfmt::skip]
-    const ALL: [ApiError; 8] = [
+    const ALL: [ApiError; 9] = [
         ApiError::OriginRequired, ApiError::HeaderRequired, ApiError::BadRequest,
-        ApiError::TooLarge, ApiError::NotFound, ApiError::NotAvailable, ApiError::Busy,
-        ApiError::Backend,
+        ApiError::TooLarge, ApiError::NotFound, ApiError::NotAvailable,
+        ApiError::ScreenOffRefused, ApiError::Busy, ApiError::Backend,
     ];
+    const SCREEN_OFF: &str = r#"{"state":"off"}"#;
+    const SCREEN_ON: &str = r#"{"state":"on"}"#;
+    const REFUSED: &str = "403 screen_off_refused";
 
     fn config(extra: &str) -> Config {
         let src = format!("upstream = \"http://spot.example:8080\"\n{extra}");
@@ -472,14 +490,15 @@ mod tests {
                 "200 {{\"capabilities\":{caps},\"key\":null,\"paired\":{paired},{rest},\"version\":\"{version}\"}}"
             )
         };
-        let lit = r#""backlight":true,"dpms":true"#;
+        // `dpms` is `false` whatever the backend can do, until #19.
+        let lit = r#""backlight":true,"dpms":false"#;
         assert_eq!(call(addr, "info", "").await, info(lit, false));
         api.set_paired(source.describe().1 == Ok("ok"));
         assert_eq!(call(addr, "info", "").await, info(lit, true));
         let (hdmi, _) = mock(false).await;
         let hdmi = call(hdmi, "info", "").await;
         assert!(
-            hdmi.contains(r#"{"backlight":false,"dpms":true,"#),
+            hdmi.contains(r#"{"backlight":false,"dpms":false,"#),
             "{hdmi}"
         );
         let (none, _) = start(&config(""), None).await;
@@ -511,9 +530,7 @@ mod tests {
         #[rustfmt::skip]
         let steps = [
             ("screen", "", r#"200 {"state":"on"}"#),
-            ("screen", r#"{"state":"off"}"#, r#"200 {"state":"off"}"#),
-            ("screen", "", r#"200 {"state":"off"}"#),
-            ("screen", r#"{"state":"on"}"#, r#"200 {"state":"on"}"#),
+            ("screen", SCREEN_ON, r#"200 {"state":"on"}"#),
             ("backlight", "", r#"200 {"min":10,"percent":100}"#),
             ("backlight", r#"{"percent":40}"#, r#"200 {"min":10,"percent":40}"#),
             ("backlight", "", r#"200 {"min":10,"percent":40}"#),
@@ -533,6 +550,34 @@ mod tests {
         }
         assert_eq!(mock.is_on().ok(), Some(true));
         assert_eq!(mock.brightness().ok(), Some(100));
+    }
+
+    /// FS-SR-14: until the helper can wake the screen (#19), the page can't
+    /// turn it off. It can still read the state and turn it on.
+    #[tokio::test]
+    async fn the_page_cannot_turn_the_screen_off() {
+        let (addr, mock) = mock(true).await;
+        assert_eq!(call(addr, "screen", SCREEN_OFF).await, REFUSED);
+        assert_eq!(mock.is_on().ok(), Some(true));
+        assert_eq!(call(addr, "screen", "").await, r#"200 {"state":"on"}"#);
+        // The change rule comes first, and the refusal has the usual fields.
+        let path = format!("{V1}/screen");
+        let bare = raw(addr, "PUT", &path, "", SCREEN_OFF).await;
+        assert_eq!(outcome(&bare), "403 origin_required");
+        let full = raw(addr, "PUT", &path, &own(addr), SCREEN_OFF).await;
+        assert!(full.contains(r#""source":"ferroscreen""#), "{full}");
+        assert!(full.contains("cache-control: no-store"), "{full}");
+        assert_eq!(mock.is_on().ok(), Some(true));
+        // A screen that is off some other way (`ferroscreend --screen off`)
+        // reads as off, and the page can turn it on.
+        assert!(mock.set_on(false).is_ok());
+        assert_eq!(call(addr, "screen", "").await, r#"200 {"state":"off"}"#);
+        assert_eq!(call(addr, "screen", SCREEN_OFF).await, REFUSED);
+        assert_eq!(
+            call(addr, "screen", SCREEN_ON).await,
+            r#"200 {"state":"on"}"#
+        );
+        assert_eq!(mock.is_on().ok(), Some(true));
     }
 
     #[tokio::test]
@@ -635,8 +680,8 @@ mod tests {
         #[rustfmt::skip]
         let paths = [
             "", "/", "/v1", "/v1/", "/v1/pin", "/v1/host", "/v1/host/restart", "/v1/network",
-            "/v1/updates", "/v1/pair", "/v1/key", "/v1/upstream", "/v1/config", "/v1/info/key",
-            "/v1/night/", "/v2/info", "/healthz", "/api/v1/status",
+            "/v1/updates", "/v1/pair", "/v1/key", "/v1/upstream", "/v1/config", "/v1/info/",
+            "/v1/info/key", "/v1/night/", "/v2/info", "/healthz", "/api/v1/status",
         ];
         for path in paths {
             let path = format!("{PREFIX}{path}");
@@ -653,10 +698,10 @@ mod tests {
     async fn a_box_without_the_backend_has_no_such_control() {
         let (none, _) = start(&config(""), None).await;
         let (hdmi, _) = mock(false).await;
-        let (off, dim) = (r#"{"state":"off"}"#, r#"{"percent":40}"#);
+        let dim = r#"{"percent":40}"#;
         #[rustfmt::skip]
         let cases = [
-            (none, "screen", ""), (none, "screen", off), (none, "backlight", ""),
+            (none, "screen", ""), (none, "screen", SCREEN_ON), (none, "backlight", ""),
             (none, "backlight", dim), (hdmi, "backlight", ""), (hdmi, "backlight", dim),
         ];
         for (addr, name, body) in cases {
@@ -666,7 +711,14 @@ mod tests {
                 "{name} {body}"
             );
         }
-        assert_eq!(call(hdmi, "screen", off).await, r#"200 {"state":"off"}"#);
+        assert_eq!(
+            call(hdmi, "screen", SCREEN_ON).await,
+            r#"200 {"state":"on"}"#
+        );
+        // `off` is refused before the backend is asked, so on every box.
+        for addr in [none, hdmi] {
+            assert_eq!(call(addr, "screen", SCREEN_OFF).await, REFUSED);
+        }
         assert_eq!(call(none, "night", r#"{"mode":"on"}"#).await, ON);
     }
 
@@ -702,13 +754,15 @@ mod tests {
         });
         assert!(stuck.describe() == "stuck" && stuck.capabilities().power);
         let (addr, _) = start(&config(""), Some(stuck)).await;
-        let off = r#"{"state":"off"}"#;
-        let first = tokio::spawn(async move { call(addr, "screen", off).await });
+        let on = SCREEN_ON;
+        let first = tokio::spawn(async move { call(addr, "screen", on).await });
         assert_eq!(waiting.recv().await, Some(()));
         // FS-SR-11: while one call runs, the next is refused, not queued.
-        for (name, body) in [("screen", ""), ("screen", off), ("backlight", "")] {
+        for (name, body) in [("screen", ""), ("screen", on), ("backlight", "")] {
             assert_eq!(call(addr, name, body).await, "503 busy", "{name} {body}");
         }
+        // The refusal of `off` takes no display call, so it isn't `busy`.
+        assert_eq!(call(addr, "screen", SCREEN_OFF).await, REFUSED);
         assert_eq!(call(addr, "night", "").await, AUTO);
         assert!(release.send(()).is_ok());
         assert_eq!(first.await.ok().as_deref(), Some(r#"200 {"state":"on"}"#));
@@ -721,7 +775,7 @@ mod tests {
         }
         // The other end of the channel is gone: the call fails, the permit returns.
         drop(release);
-        assert_eq!(call(addr, "screen", off).await, "500 backend_failed");
+        assert_eq!(call(addr, "screen", on).await, "500 backend_failed");
         assert_eq!(call(addr, "screen", "").await, r#"200 {"state":"on"}"#);
     }
 

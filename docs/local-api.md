@@ -15,7 +15,7 @@ those paths. The code is `crates/ferroscreend/src/local_api.rs`.
 | Path | Methods | What |
 |---|---|---|
 | [`info`](#info) | `GET` | The helper, the screen and what it can do |
-| [`screen`](#screen) | `GET`, `PUT` | The screen on or off |
+| [`screen`](#screen) | `GET`, `PUT` | Whether the screen is on, and turning it on. Turning it off is refused for now |
 | [`backlight`](#backlight) | `GET`, `PUT` | Brightness |
 | [`night`](#night) | `GET`, `PUT` | Night mode |
 
@@ -59,7 +59,7 @@ pairing, the network, updates, or restarting and powering off the box, and there
   "key": null,
   "capabilities": {
     "backlight": true,
-    "dpms": true,
+    "dpms": false,
     "night": true,
     "pin": false,
     "host": false,
@@ -77,7 +77,7 @@ pairing, the network, updates, or restarting and powering off the box, and there
 | `paired` | Whether a screen key is stored |
 | `key` | `null` for now. Once pairing ([#24](https://github.com/gx1400/FerroScreen/issues/24)) stores them: `{"id": …, "name": …}`, the key's public id and name. **Never the key**, a part of it or a hash of it (FS-SR-2) |
 | `capabilities.backlight` | Brightness can be read and set: show the slider |
-| `capabilities.dpms` | The screen can be turned off and on, by its backlight or by the compositor: show *Screen off* |
+| `capabilities.dpms` | The page can turn the screen off: show *Screen off*. **Always `false` so far**, on every box, because `PUT screen` refuses `off` until the helper can wake the screen ([#19](https://github.com/gx1400/FerroScreen/issues/19)). After that it says whether the box can do it, by its backlight or by the compositor |
 | `capabilities.night` | The helper keeps the night mode |
 | `capabilities.pin` | A screen PIN is set ([#26](https://github.com/gx1400/FerroScreen/issues/26)). Always `false` so far |
 | `capabilities.host`, `.network`, `.updates` | The System tier's helper pages exist on this box (#37 to #39). Always `false` so far. Their controls are not part of this API |
@@ -86,11 +86,18 @@ pairing, the network, updates, or restarting and powering off the box, and there
 
 `GET /_ferroscreen/v1/screen` answers `{"state": "on"}` or `{"state": "off"}`.
 
-`PUT /_ferroscreen/v1/screen` with `{"state": "off"}` or `{"state": "on"}` turns the screen off or on and answers
-with the state read back. Without `capabilities.dpms` both answer `404 not_available`.
+`PUT /_ferroscreen/v1/screen` with `{"state": "on"}` turns the screen on and answers with the state read back.
 
-Waking the screen on a touch or a key after it was turned off is the helper's job, not the page's
-([#19](https://github.com/gx1400/FerroScreen/issues/19), FS-SR-14). That part isn't built yet.
+**`{"state": "off"}` is refused for now** with `403 screen_off_refused`, on every box and before the display is
+touched. Waking the screen on a touch or a key after it was turned off is the helper's job, not the page's (FS-SR-14),
+and that part isn't built yet ([#19](https://github.com/gx1400/FerroScreen/issues/19)). Until it is, a page that
+could turn the screen off could leave it dark for good. #19 lifts the refusal in the same change that adds the wake.
+
+- The screen can still be off, for example after `ferroscreend --screen off` on the box; `GET` says so and
+  `{"state": "on"}` turns it on.
+- `capabilities.dpms` is `false` meanwhile, so the page shows no *Screen off* button. `GET` and `{"state": "on"}`
+  don't depend on it.
+- On a box with no display backend at all, `GET` and `{"state": "on"}` answer `404 not_available`.
 
 ## `backlight`
 
@@ -136,6 +143,7 @@ An error has the same fields as a refusal by the gate, with fixed text and nothi
 | `413` | `too_large` | The body is too large. |
 | `404` | `not_found` | FerroScreen has nothing at this address. |
 | `404` | `not_available` | This screen has no such control. |
+| `403` | `screen_off_refused` | The page can't turn the screen off yet. |
 | `503` | `busy` | The screen is still handling the last request. |
 | `500` | `backend_failed` | The screen didn't take the change. See the FerroScreen log. |
 
