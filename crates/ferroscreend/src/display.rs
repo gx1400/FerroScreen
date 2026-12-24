@@ -4,17 +4,23 @@
 //! A panel with a sysfs backlight (`/sys/class/backlight/*`: the Touch
 //! Displays, most DSI panels) gets brightness and on/off through it; the
 //! udev rule in `udev/` gives the `video` group write access (FS-NFR-6).
-//! Without one (HDMI), on/off will go through wlr output power management
-//! with `wlopm` (part B of #18), and brightness is unsupported. The calls
-//! block: async callers (#11, #19) run them on a blocking thread.
+//! Without one (HDMI), on/off goes through wlr output power management with
+//! `wlopm`, and brightness is unsupported. The calls block: async callers
+//! (#11, #19) run them on a blocking thread. `wlopm` is started directly with
+//! fixed arguments and the validated output name, never through a shell.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::io;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 
 /// Where the kernel lists backlight devices.
 pub const SYSFS_BACKLIGHT: &str = "/sys/class/backlight";
+/// The wlr output power management client, looked up in `PATH`.
+pub const WLOPM: &str = "wlopm";
 /// `bl_power` values: `FB_BLANK_UNBLANK` and `FB_BLANK_POWERDOWN`.
 const BL_ON: u32 = 0;
 const BL_OFF: u32 = 4;
@@ -207,6 +213,95 @@ impl Screen for SysfsBacklight {
     }
 }
 
+/// Screen off and on through `wlopm` (wlr output power management).
+#[derive(Debug)]
+pub struct Wlopm {
+    program: PathBuf,
+    /// An output name, or `*` for all.
+    output: String,
+}
+
+impl Wlopm {
+    #[must_use]
+    pub fn new(program: PathBuf, output: Option<&str>) -> Self {
+        Self {
+            program,
+            output: output.unwrap_or("*").to_owned(),
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> io::Result<String> {
+        let mut tries = 0;
+        let out = loop {
+            match Command::new(&self.program)
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+            {
+                // A program just replaced on disk can be busy for a moment
+                // (and is, in the tests).
+                Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                r => break r?,
+            }
+        };
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let first: String = err.lines().next().unwrap_or("").chars().take(200).collect();
+            let msg = format!("wlopm failed ({}): {first}", out.status);
+            return Err(io::Error::other(msg));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+}
+
+impl Screen for Wlopm {
+    fn describe(&self) -> String {
+        format!("wlopm, output {}", self.output)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            brightness: false,
+            power: true,
+        }
+    }
+
+    fn brightness(&self) -> io::Result<u8> {
+        Err(unsupported())
+    }
+
+    fn set_brightness(&self, _: u8) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    /// `wlopm` with no arguments prints `<output> <on|off>` per line. With
+    /// `*`, the screen counts as on while any output is on.
+    fn is_on(&self) -> io::Result<bool> {
+        let text = self.run(&[])?;
+        let states: Vec<&str> = text
+            .lines()
+            .filter_map(|l| {
+                let mut w = l.split_whitespace();
+                let (name, state) = (w.next()?, w.next()?);
+                (self.output == "*" || name == self.output).then_some(state)
+            })
+            .collect();
+        if states.is_empty() {
+            let msg = format!("wlopm lists no output `{}`", self.output);
+            return Err(io::Error::new(io::ErrorKind::NotFound, msg));
+        }
+        Ok(states.contains(&"on"))
+    }
+
+    fn set_on(&self, on: bool) -> io::Result<()> {
+        let flag = if on { "--on" } else { "--off" };
+        self.run(&[flag, &self.output]).map(drop)
+    }
+}
+
 /// An in-memory screen for tests (#11, #19).
 #[derive(Debug)]
 pub struct MockScreen {
@@ -268,13 +363,32 @@ impl Screen for MockScreen {
     }
 }
 
-/// Picks the backend: the named backlight, else the preferred one found
-/// under `sysfs`, else none. Part B of #18 adds `wlopm` as the fallback.
-pub fn select(backlight_device: Option<&str>, sysfs: &Path) -> io::Result<Option<Box<dyn Screen>>> {
+/// The first executable `name` in the absolute directories of `path_var`.
+#[must_use]
+pub fn find_program(name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    std::env::split_paths(path_var?)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(name))
+        .find(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
+/// Picks the backend: the configured backlight, else the preferred one
+/// found under `sysfs`, else `wlopm` when it's in `path_var`, else none.
+pub fn select(
+    backlight_device: Option<&str>,
+    output: Option<&str>,
+    sysfs: &Path,
+    path_var: Option<&OsStr>,
+) -> io::Result<Option<Box<dyn Screen>>> {
     if let Some(name) = backlight_device {
         return Ok(Some(Box::new(SysfsBacklight::open(sysfs, name)?)));
     }
-    Ok(SysfsBacklight::discover(sysfs)?.map(|b| Box::new(b) as Box<dyn Screen>))
+    if let Some(b) = SysfsBacklight::discover(sysfs)? {
+        return Ok(Some(Box::new(b)));
+    }
+    Ok(find_program(WLOPM, path_var).map(|p| Box::new(Wlopm::new(p, output)) as Box<dyn Screen>))
 }
 
 /// The screen's state for `--check-config` and logs, e.g.
@@ -448,6 +562,65 @@ mod tests {
         assert!(ok(SysfsBacklight::discover(&missing)).is_none());
     }
 
+    /// A fake `wlopm` that logs its arguments and prints `listing`.
+    fn fake_wlopm(dir: &Path, listing: &str, rc: u8) -> PathBuf {
+        let p = dir.join(WLOPM);
+        let log = dir.join("args");
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nprintf '{listing}'\necho 'oops: no compositor' >&2\nexit {rc}\n",
+            log.display()
+        );
+        ok(std::fs::write(&p, script));
+        ok(std::fs::set_permissions(
+            &p,
+            std::fs::Permissions::from_mode(0o755),
+        ));
+        p
+    }
+
+    #[test]
+    fn wlopm_turns_outputs_off_and_on() {
+        let d = ok(tempfile::tempdir());
+        let prog = fake_wlopm(d.path(), "HDMI-A-1 off\\nHDMI-A-2 on\\n", 0);
+        let all = Wlopm::new(prog.clone(), None);
+        assert_eq!(all.describe(), "wlopm, output *");
+        assert_eq!(
+            all.capabilities(),
+            Capabilities {
+                brightness: false,
+                power: true
+            }
+        );
+        assert!(ok(all.is_on()));
+        ok(all.set_on(false));
+        let one = Wlopm::new(prog.clone(), Some("HDMI-A-1"));
+        assert!(!ok(one.is_on()));
+        assert_eq!(state(&one), "off");
+        ok(one.set_on(true));
+        let args = ok(std::fs::read_to_string(d.path().join("args")));
+        // Two reads by `is_on` and `state`, between the two writes.
+        assert_eq!(args, "\n--off *\n\n\n--on HDMI-A-1\n");
+        for e in [one.brightness().err(), one.set_brightness(5).err()] {
+            assert_eq!(e.map(|e| e.kind()), Some(io::ErrorKind::Unsupported));
+        }
+        let e = Wlopm::new(prog, Some("DSI-1")).is_on().err();
+        assert_eq!(e.map(|e| e.kind()), Some(io::ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn wlopm_failures_name_the_cause() {
+        let d = ok(tempfile::tempdir());
+        let w = Wlopm::new(fake_wlopm(d.path(), "", 1), None);
+        let e = w.set_on(false).err().map_or_default(|e| e.to_string());
+        assert!(
+            e.starts_with("wlopm failed (") && e.ends_with("oops: no compositor"),
+            "{e}"
+        );
+        assert!(state(&w).starts_with("power unknown: wlopm failed"));
+        let gone = Wlopm::new(d.path().join("missing"), None);
+        assert!(gone.is_on().is_err());
+    }
+
     #[test]
     fn mock_follows_its_capabilities() {
         let m = MockScreen::new(true);
@@ -463,15 +636,28 @@ mod tests {
     }
 
     #[test]
-    fn select_takes_the_named_backlight_then_the_preferred_one() {
+    fn select_takes_config_then_sysfs_then_wlopm() {
+        let bin = ok(tempfile::tempdir());
+        let prog = fake_wlopm(bin.path(), "", 0);
+        ok(std::fs::write(bin.path().join("not-exec"), ""));
+        let path = std::env::join_paths(["relative", bin.path().to_str().unwrap_or("")]);
+        let path = ok(path);
         let sysfs = fake_sysfs(&[("a", "raw", "9"), ("b", "raw", "9")]);
-        let pick = |dev| ok(select(dev, sysfs.path())).map(|s| s.describe());
+        let pick =
+            |dev, root: &Path| ok(select(dev, None, root, Some(&path))).map(|s| s.describe());
         assert_eq!(
-            pick(Some("b")).as_deref(),
+            pick(Some("b"), sysfs.path()).as_deref(),
             Some("sysfs backlight b (max 9)")
         );
-        assert_eq!(pick(None).as_deref(), Some("sysfs backlight a (max 9)"));
-        assert!(select(Some("x"), sysfs.path()).is_err());
-        assert!(ok(select(None, fake_sysfs(&[]).path())).is_none());
+        assert_eq!(
+            pick(None, sysfs.path()).as_deref(),
+            Some("sysfs backlight a (max 9)")
+        );
+        let none = fake_sysfs(&[]);
+        assert_eq!(pick(None, none.path()).as_deref(), Some("wlopm, output *"));
+        assert!(select(Some("x"), None, none.path(), None).is_err());
+        assert!(ok(select(None, None, none.path(), None)).is_none());
+        assert_eq!(find_program(WLOPM, Some(&path)), Some(prog));
+        assert_eq!(find_program("not-exec", Some(&path)), None);
     }
 }

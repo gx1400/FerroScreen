@@ -8,18 +8,101 @@ pub mod display;
 pub mod gate;
 pub mod key;
 
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use axum::Router;
 use axum::routing::get;
 use tokio::net::TcpListener;
 
 use crate::config::Config;
+use crate::display::Screen;
 use crate::key::KeySource;
+
+/// Where display backends are looked for: the backlight class dir, and
+/// `PATH` for `wlopm`. Tests point both at fakes.
+#[derive(Debug, Clone)]
+pub struct DisplayHost {
+    pub sysfs: PathBuf,
+    pub path_var: Option<OsString>,
+}
+
+impl DisplayHost {
+    #[must_use]
+    pub fn system() -> Self {
+        Self {
+            sysfs: display::SYSFS_BACKLIGHT.into(),
+            path_var: std::env::var_os("PATH"),
+        }
+    }
+
+    pub fn select(&self, config: &Config) -> io::Result<Option<Box<dyn Screen>>> {
+        display::select(
+            config.backlight_device.as_deref(),
+            config.output.as_deref(),
+            &self.sysfs,
+            self.path_var.as_deref(),
+        )
+    }
+
+    /// The backend and its state, or why there is none. Never fatal: the
+    /// screen works without brightness control (FS-FR-9 hides it).
+    #[must_use]
+    pub fn report(&self, config: &Config) -> String {
+        match self.select(config) {
+            Ok(Some(s)) => format!("{} ({})", s.describe(), display::state(s.as_ref())),
+            Ok(None) => "none (no backlight and no wlopm)".into(),
+            Err(e) => format!("unavailable ({e})"),
+        }
+    }
+}
+
+/// A one-shot display change from the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayAction {
+    Brightness(u8),
+    Power(bool),
+}
+
+fn load_or_report(path: &Path, out: &mut String) -> Option<Config> {
+    config::load(path)
+        .map_err(|errors| {
+            for e in errors {
+                let _ = writeln!(out, "error: {e}");
+            }
+        })
+        .ok()
+}
+
+/// Applies `action` to the selected backend: the report and whether it
+/// worked.
+#[must_use]
+pub fn display_action(path: &Path, host: &DisplayHost, action: DisplayAction) -> (String, bool) {
+    let mut out = String::new();
+    let Some(config) = load_or_report(path, &mut out) else {
+        return (out, false);
+    };
+    let screen = match host.select(&config) {
+        Ok(Some(s)) => s,
+        Ok(None) => return ("error: no backlight and no wlopm\n".into(), false),
+        Err(e) => return (format!("error: {e}\n"), false),
+    };
+    let done = match action {
+        DisplayAction::Brightness(p) => screen.set_brightness(p),
+        DisplayAction::Power(on) => screen.set_on(on),
+    };
+    match done {
+        Ok(()) => {
+            let state = display::state(screen.as_ref());
+            (format!("{}: {state}\n", screen.describe()), true)
+        }
+        Err(e) => (format!("error: {}: {e}\n", screen.describe()), false),
+    }
+}
 
 /// Log filter variable, e.g. `FERROSCREEN_LOG=debug`.
 pub const LOG_ENV: &str = "FERROSCREEN_LOG";
@@ -46,22 +129,21 @@ pub fn init_logging() {
 
 /// The `--check-config` report and whether everything is usable.
 #[must_use]
-pub fn check_config(path: &Path, credentials_dir: Option<&Path>) -> (String, bool) {
+pub fn check_config(
+    path: &Path,
+    credentials_dir: Option<&Path>,
+    host: &DisplayHost,
+) -> (String, bool) {
     let mut out = format!("config: {}\n", path.display());
-    let config = match config::load(path) {
-        Ok(c) => c,
-        Err(errors) => {
-            for e in errors {
-                let _ = writeln!(out, "error: {e}");
-            }
-            return (out, false);
-        }
+    let Some(config) = load_or_report(path, &mut out) else {
+        return (out, false);
     };
     let (source, state) = KeySource::select(&config.key_file, credentials_dir).describe();
     let _ = writeln!(out, "upstream: {}", config.upstream);
     let _ = writeln!(out, "listen: {}", config.listen);
     let name = config.screen_name.as_deref().unwrap_or("(not set)");
     let _ = writeln!(out, "screen_name: {name}");
+    let _ = writeln!(out, "display: {}", host.report(&config));
     let ok = state.is_ok();
     let state = state.map_or_else(|e| e, str::to_owned);
     let _ = writeln!(out, "key: {source} ({state})");
@@ -105,13 +187,19 @@ pub async fn serve(
 }
 
 /// Runs the daemon with a validated config until SIGTERM or SIGINT.
-pub async fn run(config: Config, credentials_dir: Option<&Path>) -> io::Result<()> {
+pub async fn run(
+    config: Config,
+    credentials_dir: Option<&Path>,
+    host: &DisplayHost,
+) -> io::Result<()> {
     let (source, state) = KeySource::select(&config.key_file, credentials_dir).describe();
     let state = state.map_or_else(|e| e, str::to_owned);
     let msg = format!(
         "config loaded upstream={} key_source=\"{source}\" key={state}",
         config.upstream
     );
+    tracing::info!("{msg}");
+    let msg = format!("display backend=\"{}\"", host.report(&config));
     tracing::info!("{msg}");
     let listener = bind(config.listen).await?;
     let msg = format!("listening addr={}", listener.local_addr()?);
@@ -236,6 +324,77 @@ mod tests {
         }
     }
 
+    /// A host with no backlight and an empty `PATH`.
+    fn no_display() -> DisplayHost {
+        DisplayHost {
+            sysfs: "/nonexistent/backlight".into(),
+            path_var: None,
+        }
+    }
+
+    /// A fake backlight `bl` (max 255) and a config file naming `extra`.
+    fn display_setup(extra: &str) -> (tempfile::TempDir, PathBuf, DisplayHost) {
+        let d = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dev = d.path().join("sys/bl");
+        std::fs::create_dir_all(&dev).unwrap_or_else(|e| panic!("{e}"));
+        for (f, v) in [
+            ("max_brightness", "255"),
+            ("brightness", "0"),
+            ("bl_power", "0"),
+        ] {
+            std::fs::write(dev.join(f), v).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let cfg = d.path().join("c.toml");
+        let key = d.path().join("key");
+        let body = format!(
+            "upstream = \"http://a\"\nkey_file = \"{}\"\n{extra}",
+            key.display()
+        );
+        std::fs::write(&cfg, body).unwrap_or_else(|e| panic!("{e}"));
+        let host = DisplayHost {
+            sysfs: d.path().join("sys"),
+            path_var: None,
+        };
+        (d, cfg, host)
+    }
+
+    #[test]
+    fn display_actions_reach_the_backlight() {
+        let (d, cfg, host) = display_setup("");
+        let (out, ok) = display_action(&cfg, &host, DisplayAction::Brightness(50));
+        assert!(ok, "{out}");
+        assert_eq!(out, "sysfs backlight bl (max 255): brightness 50%, on\n");
+        let raw = std::fs::read_to_string(d.path().join("sys/bl/brightness"));
+        assert_eq!(raw.ok().as_deref(), Some("64"));
+        let (out, ok) = display_action(&cfg, &host, DisplayAction::Power(false));
+        assert!(ok && out.ends_with("brightness 50%, off\n"), "{out}");
+        let (out, ok) = check_config(&cfg, None, &host);
+        assert!(
+            ok && out.contains("display: sysfs backlight bl (max 255) ("),
+            "{out}"
+        );
+
+        let (out, ok) = display_action(&cfg, &host, DisplayAction::Brightness(101));
+        assert!(!ok && out.starts_with("error: sysfs backlight bl"), "{out}");
+        let (out, ok) = display_action(&cfg, &no_display(), DisplayAction::Power(true));
+        assert!(!ok && out == "error: no backlight and no wlopm\n", "{out}");
+        let missing = d.path().join("missing.toml");
+        let (out, ok) = display_action(&missing, &host, DisplayAction::Power(true));
+        assert!(!ok && out.starts_with("error: cannot read"), "{out}");
+    }
+
+    #[test]
+    fn a_missing_backlight_is_reported_not_fatal() {
+        let (_d, cfg, host) = display_setup("backlight_device = \"gone\"\n");
+        let (out, ok) = check_config(&cfg, None, &host);
+        assert!(
+            ok && out.contains("display: unavailable (backlight `gone`: "),
+            "{out}"
+        );
+        let (out, ok) = display_action(&cfg, &host, DisplayAction::Power(true));
+        assert!(!ok && out.starts_with("error: backlight `gone`: "), "{out}");
+    }
+
     #[test]
     fn check_config_reports_without_the_key() {
         let d = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
@@ -246,20 +405,21 @@ mod tests {
             key.display()
         );
         std::fs::write(&cfg, body).unwrap_or_else(|e| panic!("{e}"));
-        let (out, ok) = check_config(&cfg, None);
+        let (out, ok) = check_config(&cfg, None, &no_display());
         assert!(
             ok && out.contains("key: file ") && out.contains("(missing)"),
             "{out}"
         );
         assert!(
-            out.contains("screen_name: (not set)\n") && out.ends_with("ok\n"),
+            out.contains("screen_name: (not set)\ndisplay: none (no backlight and no wlopm)\n")
+                && out.ends_with("ok\n"),
             "{out}"
         );
         std::fs::create_dir(&key).unwrap_or_else(|e| panic!("{e}"));
-        let (out, ok) = check_config(&cfg, None);
+        let (out, ok) = check_config(&cfg, None, &no_display());
         assert!(!ok && out.contains("(unreadable: "), "{out}");
         std::fs::write(&cfg, "listen = \"0.0.0.0:1\"\n").unwrap_or_else(|e| panic!("{e}"));
-        let (out, ok) = check_config(&cfg, None);
+        let (out, ok) = check_config(&cfg, None, &no_display());
         assert!(!ok && out.contains("error: line 1: refusing"), "{out}");
     }
 }

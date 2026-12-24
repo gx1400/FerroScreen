@@ -11,9 +11,12 @@ listen = "127.0.0.1:7391"
 screen_name = "Shack"
 # The screen key, written at pairing. Default:
 key_file = "/var/lib/ferroscreen/key"
+# Optional, for boxes with more than one backlight or monitor (see below):
+backlight_device = "10-0045"
+output = "HDMI-A-1"
 ```
 
-The display, idle, night and PIN sections come with later issues.
+The idle, night and PIN sections come with later issues.
 
 ## Rules
 
@@ -30,6 +33,36 @@ its line in the file. No message repeats a value from the file.
 - `upstream`'s host is a name (ASCII letters, digits, `-`, `.`) or an IPv6 address in `[...]`; an optional port is 1
   to 65535. It has no query or fragment. `key_file` is an absolute path. `screen_name` is 1 to 64 printable
   characters.
+- `backlight_device` and `output` are plain names: 1 to 64 letters, digits, `-`, `_`, `.` or `:`, not starting with
+  `.` or `-`. `output` may also be `*`.
+
+## Screen brightness and power
+
+`ferroscreend` picks one backend (#18):
+
+1. **sysfs backlight**, the device named in `backlight_device`. Without one it uses the first device in
+   `/sys/class/backlight`, preferring type `firmware`, then `platform`, then `raw` (the kernel's advice), then name
+   order. The Touch Displays and most DSI panels have one. Brightness 0–100 maps onto the device's `max_brightness`
+   on a square curve, rounded up: 1 % is the lowest lit step, and the lower half of the slider covers the dimmest
+   quarter of the range, where the eye notices each step most.
+   Off and on write `bl_power`. The udev rule in [`udev/`](../udev/README.md) gives the `video` group write access.
+2. **wlopm** (wlr output power management), when there's no backlight and `wlopm` is in `PATH`: HDMI monitors. It
+   turns the `output` off and on (all outputs when unset or `*`). Brightness is unsupported. `wlopm` talks to the
+   compositor, so the unit needs `WAYLAND_DISPLAY` in the user manager's environment (the labwc session, #14).
+3. **none**: no brightness or screen-off control. The screen still works.
+
+A missing or broken backlight never stops `ferroscreend`; `--check-config` reports it on the `display:` line.
+
+To set brightness or power once, by hand or to test a panel:
+
+```console
+$ ferroscreend --brightness 40
+sysfs backlight 10-0045 (max 31): brightness 40%, on
+$ ferroscreend --screen off
+sysfs backlight 10-0045 (max 31): brightness 40%, off
+```
+
+Each exits 1, with the reason, when there's no backend or the write fails.
 
 ## The screen key
 
@@ -54,6 +87,7 @@ config: /etc/ferroscreen/ferroscreen.toml
 upstream: http://127.0.0.1:8080
 listen: 127.0.0.1:7391
 screen_name: Shack
+display: sysfs backlight 10-0045 (max 31) (brightness 40%, on)
 key: file /var/lib/ferroscreen/key (missing)
 ok
 ```
