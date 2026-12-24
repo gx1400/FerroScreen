@@ -1,0 +1,58 @@
+{
+  "URLBlocklist": ["*"],
+  "URLAllowlist": ["http://127.0.0.1:7391"],
+  "NewTabPageLocation": "http://127.0.0.1:7391/screen",
+  "ProxySettings": {
+    "ProxyMode": "fixed_servers",
+    "ProxyServer": "127.0.0.1:9",
+    "ProxyBypassList": "<-loopback>;127.0.0.1"
+  },
+  "QuicAllowed": false,
+  "WebRtcIPHandling": "disable_non_proxied_udp",
+
+  "DeveloperToolsAvailability": 2,
+  "RemoteDebuggingAllowed": false,
+
+  "ExtensionInstallBlocklist": ["*"],
+  "DefaultPopupsSetting": 2,
+  "IncognitoModeAvailability": 1,
+  "BrowserGuestModeEnabled": false,
+  "BrowserAddPersonEnabled": false,
+
+  "DownloadRestrictions": 3,
+  "AllowFileSelectionDialogs": false,
+  "DefaultFileSystemReadGuardSetting": 2,
+  "DefaultFileSystemWriteGuardSetting": 2,
+  "PrintingEnabled": false,
+
+  "TranslateEnabled": false,
+  "PasswordManagerEnabled": false,
+  "PasswordLeakDetectionEnabled": false,
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "AutofillSettings": [
+    { "url_pattern": "*", "blocked_types": ["contact_info", "identity_docs", "travel", "payments"] }
+  ],
+  "BrowserSignin": 0,
+  "SyncDisabled": true,
+  "SpellcheckEnabled": false,
+  "SpellCheckServiceEnabled": false,
+  "SafeBrowsingProtectionLevel": 0,
+  "MetricsReportingEnabled": false,
+  "BackgroundModeEnabled": false,
+
+  "ComponentUpdatesEnabled": false,
+  "ChromeVariations": 2,
+  "DomainReliabilityAllowed": false,
+  "UrlKeyedAnonymizedDataCollectionEnabled": false,
+  "UserFeedbackAllowed": false,
+  "NetworkPredictionOptions": 2,
+  "SearchSuggestEnabled": false,
+  "DefaultSearchProviderEnabled": false,
+  "AlternateErrorPagesEnabled": false,
+  "BrowserNetworkTimeQueriesEnabled": false,
+  "DnsOverHttpsMode": "off",
+  "EnableMediaRouter": false,
+  "DefaultBrowserSettingEnabled": false,
+  "PromotionsEnabled": false
+}

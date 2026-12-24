@@ -52,7 +52,7 @@ SSE stream and a scoped key (decision 1).
 | Piece | What it does | Where | State |
 |---|---|---|---|
 | greetd + labwc session | Auto-login at boot, no key bindings out of the kiosk, rotation and touch mapping (decision 6) | `session/` | On `main` (#14; #21 in part). Restart after labwc exits: #50. cage alternative: #15 |
-| Chromium | Shows `/screen` full screen; reaches only the helper's origins (FS-SR-20) | `session/bin/ferroscreen-kiosk` | Launcher on `main` (#14). Policy lockdown: #16 |
+| Chromium | Shows `/screen` full screen; reaches only the helper's origins (FS-SR-20) | `session/bin/ferroscreen-kiosk`, `session/chromium/ferroscreen.json` | Launcher (#14) and policy lockdown (#16) on `main`; installed by #17 |
 | `ferroscreend` config and key | Reads `ferroscreen.toml` and the key file, refuses a world-readable key | `crates/ferroscreend` | On `main` (#9, [config.md](config.md)). Writing the key: #25 |
 | Request gate | The five checks before anything is forwarded | `gate.rs` | On `main` (#10, [proxy.md](proxy.md)); a request that passes gets `404` for now |
 | Reverse proxy | Forwards to the upstream with the key, SSE passed through | `crates/ferroscreend` | To build (#10) |
