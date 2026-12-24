@@ -128,7 +128,6 @@ struct Inner {
     own: SocketAddr,
     screen: Option<Arc<dyn Screen>>,
     screen_name: Option<String>,
-    upstream: String,
     paired: AtomicBool,
     night: Mutex<NightMode>,
     /// One display call at a time and none waiting (FS-SR-11).
@@ -153,7 +152,6 @@ impl LocalApi {
             own,
             screen,
             screen_name: config.screen_name.clone(),
-            upstream: config.upstream.clone(),
             paired: AtomicBool::new(paired),
             night: Mutex::new(NightMode::Auto),
             display: Arc::new(Semaphore::new(1)),
@@ -269,10 +267,13 @@ async fn body<T: DeserializeOwned>(request: Request) -> Result<T, ApiError> {
 
 async fn info(State(api): State<LocalApi>) -> Response {
     let caps = api.0.screen.as_ref().map(|s| s.capabilities());
+    // No upstream address, the key or the PIN here (FS-SR-13). `source`
+    // tells the page the helper answered: FerroSpot serves its page with
+    // `200` for every path outside `/api`, this prefix included.
     let body = json!({
+        "source": "ferroscreen",
         "version": env!("CARGO_PKG_VERSION"),
         "screen_name": api.0.screen_name,
-        "upstream": api.0.upstream,
         "paired": api.0.paired.load(Ordering::Relaxed),
         // The key's public id and name, once pairing (#24) stores them.
         "key": null,
@@ -483,8 +484,7 @@ mod tests {
             let caps = format!(
                 "{{{caps},\"host\":false,\"network\":false,\"night\":true,\"pin\":false,\"updates\":false}}"
             );
-            let rest =
-                "\"screen_name\":\"Shack \\\"A\\\"\",\"upstream\":\"http://spot.example:8080\"";
+            let rest = "\"screen_name\":\"Shack \\\"A\\\"\",\"source\":\"ferroscreen\"";
             let version = env!("CARGO_PKG_VERSION");
             format!(
                 "200 {{\"capabilities\":{caps},\"key\":null,\"paired\":{paired},{rest},\"version\":\"{version}\"}}"
@@ -493,6 +493,12 @@ mod tests {
         // `dpms` is `false` whatever the backend can do, until #19.
         let lit = r#""backlight":true,"dpms":false"#;
         assert_eq!(call(addr, "info", "").await, info(lit, false));
+        // What the page checks to tell the helper from FerroSpot's page.
+        let head = raw(addr, "GET", &format!("{V1}/info"), "", "").await;
+        assert!(
+            head.contains("content-type: application/json\r\n"),
+            "{head}"
+        );
         api.set_paired(source.describe().1 == Ok("ok"));
         assert_eq!(call(addr, "info", "").await, info(lit, true));
         let (hdmi, _) = mock(false).await;
@@ -520,6 +526,8 @@ mod tests {
             }
         }
         assert!(seen.len() > 2000 && !seen.contains(TEST_KEY), "{seen}");
+        // Nor the upstream address (FS-SR-13).
+        assert!(!seen.contains("spot.example"), "{seen}");
         let answers = seen.matches("HTTP/1.1 ").count();
         assert_eq!(seen.matches("cache-control: no-store").count(), answers);
     }
@@ -796,6 +804,11 @@ mod tests {
         for needle in needles {
             assert!(doc.contains(&needle), "docs/local-api.md lacks: {needle}");
         }
+        // FerroSpot serves its page with `200` outside `/api`: the page
+        // detects the helper by `source`, never by a `404`.
+        assert!(doc.contains(r#""source": "ferroscreen""#));
+        assert!(!doc.contains("FerroSpot answers `404`"));
+        assert!(!doc.contains("\"upstream\""));
         assert!(HEADER.eq_ignore_ascii_case("X-FerroScreen"));
     }
 }
