@@ -241,20 +241,21 @@ impl Refusal {
     }
 }
 
+/// The `FerroScreen` error body, also used by [`crate::proxy`]. Callers pass
+/// fixed text only, so nothing from a request or an upstream is echoed.
+pub(crate) fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
+    let body =
+        format!("{{\"source\":\"ferroscreen\",\"error\":\"{code}\",\"message\":\"{message}\"}}\n");
+    let headers = [
+        (header::CONTENT_TYPE, "application/json"),
+        (header::CACHE_CONTROL, "no-store"),
+    ];
+    (status, headers, body).into_response()
+}
+
 impl IntoResponse for Refusal {
-    /// The `FerroScreen` error body. Both texts are fixed, so nothing from the
-    /// request is echoed.
     fn into_response(self) -> Response {
-        let body = format!(
-            "{{\"source\":\"ferroscreen\",\"error\":\"{}\",\"message\":\"{}\"}}\n",
-            self.code(),
-            self.message()
-        );
-        let headers = [
-            (header::CONTENT_TYPE, "application/json"),
-            (header::CACHE_CONTROL, "no-store"),
-        ];
-        (self.status(), headers, body).into_response()
+        error_response(self.status(), self.code(), self.message())
     }
 }
 

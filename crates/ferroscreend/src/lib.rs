@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `ferroscreend`: the loopback helper between the screen's kiosk browser and
-//! `FerroSpot` (#9). This part loads the config, binds the loopback listener and
-//! logs; the proxy itself comes with #10.
+//! `FerroSpot` (#9). It loads the config, binds the loopback listener, and
+//! forwards what passes the request gate to `FerroSpot` (#10).
 
 pub mod config;
 pub mod display;
 pub mod gate;
 pub mod key;
+pub mod proxy;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -14,6 +15,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::Router;
 use axum::routing::get;
@@ -22,6 +24,7 @@ use tokio::net::TcpListener;
 use crate::config::Config;
 use crate::display::Screen;
 use crate::key::KeySource;
+use crate::proxy::Proxy;
 
 /// Where display backends are looked for: the backlight class dir, and
 /// `PATH` for `wlopm`. Tests point both at fakes.
@@ -168,21 +171,25 @@ pub async fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
 }
 
 /// The routes on the proxy origin, all behind the request gate (FS-SR-7, 8,
-/// 10). `own` is the listener's bound address. Only a health check so far:
-/// what passes the gate gets `404` until the forwarding part of #10.
-pub fn router(own: SocketAddr) -> Router {
+/// 10). `own` is the listener's bound address. Besides the health check,
+/// whatever passes the gate is forwarded to the upstream.
+pub fn router(own: SocketAddr, proxy: Arc<Proxy>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
+        .fallback(proxy::forward)
+        .with_state(proxy)
         .layer(axum::middleware::from_fn_with_state(own, gate::layer))
 }
 
 /// Serves until `shutdown` resolves.
 pub async fn serve(
     listener: TcpListener,
+    proxy: Arc<Proxy>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
     // The gate needs the peer address, so the service is made per connection.
-    let app = router(listener.local_addr()?).into_make_service_with_connect_info::<SocketAddr>();
+    let app = router(listener.local_addr()?, proxy);
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
@@ -203,10 +210,15 @@ pub async fn run(
     tracing::info!("{msg}");
     let msg = format!("display backend=\"{}\"", host.report(&config));
     tracing::info!("{msg}");
+    let key = KeySource::select(&config.key_file, credentials_dir);
+    let proxy = Proxy::new(&config.upstream, key);
+    if proxy.needs_tls() {
+        tracing::warn!("an https upstream can't be reached yet: requests get 502");
+    }
     let listener = bind(config.listen).await?;
     let msg = format!("listening addr={}", listener.local_addr()?);
     tracing::info!("{msg}");
-    serve(listener, shutdown_signal()).await?;
+    serve(listener, proxy, shutdown_signal()).await?;
     tracing::info!("stopped");
     Ok(())
 }
@@ -252,14 +264,24 @@ mod tests {
         out
     }
 
+    /// A proxy whose upstream is a port nothing listens on: what passes the
+    /// gate gets `502 upstream_unreachable`.
+    fn dead_proxy() -> Arc<Proxy> {
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let key = KeySource::File("/nonexistent/key".into());
+        Proxy::new(&format!("http://{free}"), key)
+    }
+
     #[tokio::test]
-    async fn serves_healthz_and_nothing_else() {
+    async fn serves_healthz_itself_and_forwards_the_rest() {
         let listener = bind("127.0.0.1:0".parse().unwrap_or_else(|e| panic!("{e}")))
             .await
             .unwrap_or_else(|e| panic!("{e}"));
         let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(serve(listener, async {
+        let server = tokio::spawn(serve(listener, dead_proxy(), async {
             let _ = rx.await;
         }));
         let health = get(addr, "/healthz").await;
@@ -270,21 +292,21 @@ mod tests {
         assert!(
             get(addr, "/api/v1/status")
                 .await
-                .starts_with("HTTP/1.1 404")
+                .starts_with("HTTP/1.1 502")
         );
         let _ = tx.send(());
         assert!(server.await.is_ok_and(|r| r.is_ok()));
     }
 
-    /// The gate over a real socket: it is in front of every route and the
-    /// `404`, and a refusal carries the `FerroScreen` body.
+    /// The gate over a real socket: it is in front of every route and of
+    /// forwarding, and a refusal carries the `FerroScreen` body.
     #[tokio::test]
     async fn the_gate_is_in_front_of_everything() {
         let listener = bind("127.0.0.1:0".parse().unwrap_or_else(|e| panic!("{e}")))
             .await
             .unwrap_or_else(|e| panic!("{e}"));
         let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
-        let server = tokio::spawn(serve(listener, std::future::pending()));
+        let server = tokio::spawn(serve(listener, dead_proxy(), std::future::pending()));
         let host = format!("Host: {addr}");
         let own = format!("{host}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: same-origin");
         let evil = format!("{host}\r\nOrigin: http://evil.example\r\nSec-Fetch-Site: cross-site");
@@ -299,7 +321,7 @@ mod tests {
             ("GET /healthz", nav, "200"),
             ("PUT /api/v1/config", nav, "403 other_origin"),
             ("PUT /api/v1/config", own, "403 not_on_a_screen"),
-            ("POST /api/v1/links/ysf", own, "404"),
+            ("POST /api/v1/links/ysf", own, "502 upstream_unreachable"),
             ("GET /api/v1/x/../config", host, "400 path_not_canonical"),
             ("PUT /api/v1//config", host, "400 path_not_canonical"),
             ("PUT /api/v1/%63onfig", host, "400 path_not_canonical"),
@@ -308,9 +330,9 @@ mod tests {
             ("PUT /API/v1/config/?x=1", host, "403 not_on_a_screen"),
             ("POST /api/v1/auth/login", host, "403 not_on_a_screen"),
             ("GET /healthz", host, "200"),
-            ("GET /api/v1/auth/session", host, "404"),
-            ("POST /api/v1/links/ysf", host, "404"),
-            ("POST /api/v1/services/mmdvm-host/restart", host, "404"),
+            ("GET /api/v1/auth/session", host, "502 upstream_unreachable"),
+            ("POST /api/v1/links/ysf", host, "502 upstream_unreachable"),
+            ("POST /api/v1/services/mmdvm-host/restart", host, "502 upstream_unreachable"),
         ];
         for (line, headers, want) in cases {
             let got = send(addr, line, headers).await;
