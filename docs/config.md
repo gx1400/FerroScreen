@@ -5,6 +5,8 @@
 ```toml
 # FerroSpot (or hub) base URL, http or https. Required.
 upstream = "http://127.0.0.1:8080"
+# Optional, for an https upstream with its own CA or a self-signed certificate (see below):
+# upstream_ca_file = "/etc/ferroscreen/hotspot-ca.pem"
 # Where the kiosk browser connects. Loopback only. Default:
 listen = "127.0.0.1:7391"
 # Optional name shown for this screen.
@@ -33,6 +35,7 @@ its line in the file. No message repeats a value from the file.
 - `upstream`'s host is a name (ASCII letters, digits, `-`, `.`) or an IPv6 address in `[...]`; an optional port is 1
   to 65535. It has no query or fragment. `key_file` is an absolute path. `screen_name` is 1 to 64 printable
   characters.
+- `upstream_ca_file` is an absolute path, and only goes with an `https` upstream.
 - `backlight_device` and `output` are plain names: 1 to 64 letters, digits, `-`, `_`, `.` or `:`, not starting with
   `.` or `-`. `output` may also be `*`.
 
@@ -64,6 +67,29 @@ sysfs backlight 10-0045 (max 31): brightness 40%, off
 
 Each exits 1, with the reason, when there's no backend or the write fails.
 
+## An https upstream
+
+With `upstream = "https://…"` the helper checks FerroSpot's certificate on every connection (FS-SR-4): it must chain
+to a trusted CA, be in date and be valid for the host in `upstream`, by name or by IP address. **No setting turns the
+check off.** A certificate that isn't accepted gets a `502` and nothing is sent, neither the request nor the key
+([proxy.md](proxy.md#errors)).
+
+Which CAs are trusted:
+
+1. **The system's**, from Debian's bundle `/etc/ssl/certs/ca-certificates.crt` (package `ca-certificates`). This is
+   right for a certificate from a public CA.
+2. **Only those in `upstream_ca_file`**, when it is set: a PEM file with one or more certificates. The system's are
+   then not trusted. Use it for a hotspot with a certificate from your own CA, or with FerroSpot's self-signed one
+   (`self_signed = true`): the file is then that certificate itself, `tls/self-signed/cert.pem` in FerroSpot's data
+   directory. Copy it from the hotspot's disk or over SSH, not from the connection you are about to pin, and never
+   copy `key.pem` beside it.
+
+The file holds certificates only, never a private key, and can be world-readable. It is read once, when the helper
+starts: restart `ferroscreend` after changing it. FerroSpot renews its self-signed certificate with the same key, and
+a pinned copy of the old one keeps matching as long as the certificate's subject (the hotspot's name) stays the same;
+after a name change, copy the new certificate. If the file can't be used, `--check-config` says why and exits 1; the
+helper still starts, for its own pages, and answers `502` instead of forwarding.
+
 ## The screen key
 
 The key comes from one of two places:
@@ -91,6 +117,10 @@ display: sysfs backlight 10-0045 (max 31) (brightness 40%, on)
 key: file /var/lib/ferroscreen/key (missing)
 ok
 ```
+
+With an `https` upstream there is one more line, before `key:`, naming the roots in use, for example
+`tls: pinned CA file /etc/ferroscreen/hotspot-ca.pem (1 trusted)`, or the reason they can't be used, which is
+an error.
 
 The key state is `ok`, `missing` (not paired), `insecure: mode <mode>, must be 0600`, `unreadable: <reason>` or
 `malformed`. The last three are errors. The exit code is 0 when the config is usable and 1 otherwise.

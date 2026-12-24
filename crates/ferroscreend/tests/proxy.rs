@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The proxy against a stub upstream (#10): the key goes up and nowhere
 //! else, browser credentials are stripped both ways, a redirect isn't
-//! followed, the event stream isn't buffered, and every bound answers with
-//! an error (FS-SR-2, 3, 9, 11).
+//! followed, the event stream isn't buffered, every bound answers with an
+//! error, and an `https` upstream whose certificate isn't accepted is sent
+//! nothing (FS-SR-2, 3, 4, 9, 11).
 
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ferroscreend::key::KeySource;
 use ferroscreend::local_api::LocalApi;
 use ferroscreend::proxy::{Limits, Proxy};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
 const KEY: &str = "fsk_proxy_test_key_91c2e7";
 const OK: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: session=abc\r\n\
@@ -36,7 +42,7 @@ fn seen(s: &Seen) -> Vec<String> {
 /// Reads one request (the body by its `Content-Length`), records it, and
 /// answers by path: `/hang` never, `/stall` with half a body. Then it waits
 /// for the proxy to hang up.
-async fn upstream_connection(mut s: TcpStream, seen: Seen) {
+async fn upstream_connection<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, seen: Seen) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let complete = |buf: &[u8]| {
@@ -95,8 +101,110 @@ async fn upstream() -> (SocketAddr, Seen) {
     (addr, seen)
 }
 
+/// A CA made for one test, with its certificate in a PEM file to pin.
+struct Ca {
+    issuer: Issuer<'static, KeyPair>,
+    file: tempfile::NamedTempFile,
+}
+
+/// Written out here because the `pem` crate's build output contains example
+/// private keys, which `gitleaks dir .` then reports (as `FerroSpot`'s tests).
+fn pem_file(der: &[u8]) -> tempfile::NamedTempFile {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----");
+    for (i, chunk) in der.chunks(3).enumerate() {
+        if i % 16 == 0 {
+            pem.push('\n');
+        }
+        let bits =
+            chunk.iter().fold(0, |n, b| (n << 8) | usize::from(*b)) << (8 * (3 - chunk.len()));
+        for digit in 0..4 {
+            pem.push(if digit <= chunk.len() {
+                char::from(ALPHABET[(bits >> (18 - 6 * digit)) & 63])
+            } else {
+                '='
+            });
+        }
+    }
+    pem.push_str("\n-----END CERTIFICATE-----\n");
+    let file = tempfile::NamedTempFile::new().unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(file.path(), pem).unwrap_or_else(|e| panic!("{e}"));
+    file
+}
+
+/// What a TLS stub serves: `cert` and its key.
+fn server_config(cert: &rcgen::Certificate, key: &KeyPair) -> ServerConfig {
+    let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der()));
+    ServerConfig::builder_with_provider(Arc::new(ferroscreend::tls::provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap_or_else(|e| panic!("{e}"))
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn params(names: &[&str], expired: bool) -> CertificateParams {
+    let names = names.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let mut params = CertificateParams::new(names).unwrap_or_else(|e| panic!("{e}"));
+    if expired {
+        params.not_after = rcgen::date_time_ymd(2020, 1, 1);
+    }
+    params
+}
+
+impl Ca {
+    fn new() -> Self {
+        let key = KeyPair::generate().unwrap_or_else(|e| panic!("{e}"));
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let cert = params.self_signed(&key).unwrap_or_else(|e| panic!("{e}"));
+        let issuer = Issuer::new(params, key);
+        let file = pem_file(cert.der());
+        Self { issuer, file }
+    }
+
+    /// A server certificate from this CA, valid for `names`.
+    fn server(&self, names: &[&str], expired: bool) -> ServerConfig {
+        let key = KeyPair::generate().unwrap_or_else(|e| panic!("{e}"));
+        let cert = params(names, expired).signed_by(&key, &self.issuer);
+        server_config(&cert.unwrap_or_else(|e| panic!("{e}")), &key)
+    }
+}
+
+/// The stub upstream behind TLS. A connection whose handshake fails is
+/// dropped, and `seen` stays empty.
+async fn tls_upstream(config: ServerConfig) -> (SocketAddr, Seen) {
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await;
+    let listener = listener.unwrap_or_else(|e| panic!("{e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let seen = Seen::default();
+    let record = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (acceptor, record) = (acceptor.clone(), Arc::clone(&record));
+            tokio::spawn(async move {
+                if let Ok(s) = acceptor.accept(tcp).await {
+                    upstream_connection(s, record).await;
+                }
+            });
+        }
+    });
+    (addr, seen)
+}
+
 /// The proxy in front of `upstream`, with or without a key file.
 async fn proxy(upstream: &str, paired: bool, limits: Limits) -> (SocketAddr, tempfile::TempDir) {
+    proxy_with(upstream, None, paired, limits).await
+}
+
+/// The same, with a pinned CA file for an `https` upstream.
+async fn proxy_with(
+    upstream: &str,
+    ca_file: Option<&Path>,
+    paired: bool,
+    limits: Limits,
+) -> (SocketAddr, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let file = dir.path().join("key");
     if paired {
@@ -109,7 +217,7 @@ async fn proxy(upstream: &str, paired: bool, limits: Limits) -> (SocketAddr, tem
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
-    let proxy = Proxy::new(upstream, KeySource::File(file), limits);
+    let proxy = Proxy::new(upstream, ca_file, KeySource::File(file), limits);
     let config = format!("upstream = \"{upstream}\"\n");
     let config = ferroscreend::config::parse(&config).unwrap_or_else(|e| panic!("{e:?}"));
     let local = LocalApi::new(addr, &config, paired, None);
@@ -312,11 +420,117 @@ async fn only_plain_requests_to_the_upstream_are_forwarded() {
     );
 }
 
+async fn assert_through_tls(upstream: &str, pin: &Path, seen_by: &Seen) {
+    let (addr, _dir) = proxy_with(upstream, Some(pin), true, Limits::default()).await;
+    let answer = get(addr, "GET /api/v1/status", "").await;
+    assert!(
+        answer.starts_with("HTTP/1.1 200") && answer.ends_with("hello"),
+        "{upstream}: {answer}"
+    );
+    let sent = seen(seen_by).join("");
+    let host = upstream.trim_start_matches("https://");
+    assert!(
+        sent.contains(&format!("authorization: bearer {KEY}\r\n")),
+        "{sent}"
+    );
+    assert!(sent.contains(&format!("host: {host}\r\n")), "{sent}");
+    // The event stream arrives piece by piece through TLS too.
+    let (_stream, answer) = open(addr, "GET /events", "\r\n", "data: one\n\n").await;
+    assert!(answer.contains("data: one\n\n"), "{upstream}: {answer}");
+}
+
+#[tokio::test]
+async fn an_https_upstream_with_a_pinned_ca_gets_the_key() {
+    let ca = Ca::new();
+    let (up, seen_by) = tls_upstream(ca.server(&["127.0.0.1", "localhost"], false)).await;
+    assert_through_tls(&format!("https://{up}"), ca.file.path(), &seen_by).await;
+    let by_name = format!("https://localhost:{}", up.port());
+    assert_through_tls(&by_name, ca.file.path(), &seen_by).await;
+}
+
+#[tokio::test]
+async fn a_hotspots_own_self_signed_certificate_can_be_the_pin() {
+    // What FerroSpot's `self_signed = true` serves: no CA, one certificate.
+    let key = KeyPair::generate().unwrap_or_else(|e| panic!("{e}"));
+    let cert = params(&["127.0.0.1"], false).self_signed(&key);
+    let cert = cert.unwrap_or_else(|e| panic!("{e}"));
+    let (up, seen_by) = tls_upstream(server_config(&cert, &key)).await;
+    let pin = pem_file(cert.der());
+    assert_through_tls(&format!("https://{up}"), pin.path(), &seen_by).await;
+    // FerroSpot renews with the same key and names: the old pin still holds.
+    let renewed = params(&["127.0.0.1"], false).self_signed(&key);
+    let renewed = renewed.unwrap_or_else(|e| panic!("{e}"));
+    assert_ne!(renewed.der(), cert.der());
+    let (up, seen_by) = tls_upstream(server_config(&renewed, &key)).await;
+    assert_through_tls(&format!("https://{up}"), pin.path(), &seen_by).await;
+}
+
+#[tokio::test]
+async fn a_certificate_that_isnt_accepted_sends_nothing() {
+    let (ca, other) = (Ca::new(), Ca::new());
+    let system = Path::new(ferroscreend::tls::SYSTEM_ROOTS).exists();
+    let cases = [
+        ("another CA is pinned", &["127.0.0.1"], false, Some(&other)),
+        ("the system roots", &["127.0.0.1"], false, None),
+        ("another name", &["other.example"], false, Some(&ca)),
+        ("expired", &["127.0.0.1"], true, Some(&ca)),
+    ];
+    for (case, names, expired, pin) in cases {
+        let (up, seen_by) = tls_upstream(ca.server(names, expired)).await;
+        let pin = pin.map(|ca| ca.file.path());
+        let upstream = format!("https://{up}");
+        let (addr, _dir) = proxy_with(&upstream, pin, true, Limits::default()).await;
+        // A box without Debian's bundle has no roots at all.
+        let code = if pin.is_some() || system {
+            "upstream_certificate"
+        } else {
+            "upstream_tls"
+        };
+        assert_error(&get(addr, "GET /screen", "").await, 502, code);
+        assert_eq!(seen(&seen_by).len(), 0, "{case}: nothing may be sent");
+    }
+}
+
+#[tokio::test]
+async fn a_tls_setup_that_cant_be_used_sends_nothing() {
+    let ca = Ca::new();
+    // The CA file is missing: no handshake is even tried.
+    let (up, seen_by) = tls_upstream(ca.server(&["127.0.0.1"], false)).await;
+    let upstream = format!("https://{up}");
+    let missing = ca.file.path().with_extension("gone");
+    let (addr, _dir) = proxy_with(&upstream, Some(&missing), true, Limits::default()).await;
+    assert_error(&get(addr, "GET /screen", "").await, 502, "upstream_tls");
+    assert_eq!(seen(&seen_by).len(), 0);
+    // A plain HTTP server where https was configured answers the handshake
+    // with an error page.
+    let plain = TcpListener::bind("127.0.0.1:0").await;
+    let plain = plain.unwrap_or_else(|e| panic!("{e}"));
+    let port = plain.local_addr().unwrap_or_else(|e| panic!("{e}")).port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = plain.accept().await {
+            let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        }
+    });
+    let upstream = format!("https://127.0.0.1:{port}");
+    let pin = Some(ca.file.path());
+    let (addr, _dir) = proxy_with(&upstream, pin, true, Limits::default()).await;
+    assert_error(&get(addr, "GET /screen", "").await, 502, "upstream_tls");
+}
+
 #[tokio::test]
 async fn an_upstream_that_cant_be_used_is_a_plain_error() {
     let (up, seen_by) = upstream().await;
-    let (addr, _dir) = proxy(&format!("https://{up}"), true, Limits::default()).await;
-    assert_error(&get(addr, "GET /screen", "").await, 502, "upstream_https");
+    // A plain HTTP server that waits for a request where https was
+    // configured: the handshake gets no answer within the connect limit.
+    let limits = Limits {
+        connect: Duration::from_millis(200),
+        ..Limits::default()
+    };
+    let ca = Ca::new();
+    let pin = Some(ca.file.path());
+    let (addr, _dir) = proxy_with(&format!("https://{up}"), pin, true, limits).await;
+    let answer = get(addr, "GET /screen", "").await;
+    assert_error(&answer, 504, "upstream_timeout");
     assert_eq!(
         seen(&seen_by).len(),
         0,
@@ -491,7 +705,7 @@ async fn an_open_stream_doesnt_hold_up_a_stop() {
     let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
     let key = KeySource::File("/nonexistent/key".into());
     let upstream = format!("http://{up}");
-    let proxy = Proxy::new(&upstream, key, Limits::default());
+    let proxy = Proxy::new(&upstream, None, key, Limits::default());
     let config = format!("upstream = \"{upstream}\"\n");
     let config = ferroscreend::config::parse(&config).unwrap_or_else(|e| panic!("{e:?}"));
     let local = LocalApi::new(addr, &config, false, None);

@@ -10,6 +10,7 @@ pub mod gate;
 pub mod key;
 pub mod local_api;
 pub mod proxy;
+pub mod tls;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -152,15 +153,25 @@ pub fn check_config(
     let name = config.screen_name.as_deref().unwrap_or("(not set)");
     let _ = writeln!(out, "screen_name: {name}");
     let _ = writeln!(out, "display: {}", host.report(&config));
+    let trust = tls::Trust::for_upstream(&config.upstream, config.upstream_ca_file.as_deref());
+    let trusted = trust.as_ref().is_none_or(Result::is_ok);
+    if let Some(trust) = trust {
+        let roots = trust.map_or_else(|e| e, |t| t.summary().to_owned());
+        let _ = writeln!(out, "tls: {roots}");
+    }
     let ok = state.is_ok();
     let state = state.map_or_else(|e| e, str::to_owned);
     let _ = writeln!(out, "key: {source} ({state})");
-    out.push_str(if ok {
-        "ok\n"
-    } else {
-        "error: the key can't be used\n"
-    });
-    (out, ok)
+    if !ok {
+        out.push_str("error: the key can't be used\n");
+    }
+    if !trusted {
+        out.push_str("error: the https upstream's certificate can't be checked\n");
+    }
+    if ok && trusted {
+        out.push_str("ok\n");
+    }
+    (out, ok && trusted)
 }
 
 /// Binds the listener, refusing any non-loopback address even if a caller
@@ -244,9 +255,19 @@ pub async fn run(
     let msg = format!("display backend=\"{}\"", host.report(&config));
     tracing::info!("{msg}");
     let key = KeySource::select(&config.key_file, credentials_dir);
-    let proxy = Proxy::new(&config.upstream, key, Limits::default());
-    if proxy.needs_tls() {
-        tracing::warn!("an https upstream can't be reached yet: requests get 502");
+    let ca_file = config.upstream_ca_file.as_deref();
+    let proxy = Proxy::new(&config.upstream, ca_file, key, Limits::default());
+    match proxy.trust() {
+        Some(Ok(roots)) => {
+            let msg = format!("https upstream checked against {roots}");
+            tracing::info!("{msg}");
+        }
+        // The helper still starts, for its own pages; requests get 502.
+        Some(Err(why)) => {
+            let msg = format!("the https upstream can't be reached, nothing is sent: {why}");
+            tracing::error!("{msg}");
+        }
+        None => {}
     }
     let listener = bind(config.listen).await?;
     let own = listener.local_addr()?;
@@ -314,7 +335,7 @@ mod tests {
             .and_then(|l| l.local_addr())
             .unwrap_or_else(|e| panic!("{e}"));
         let key = KeySource::File("/nonexistent/key".into());
-        Proxy::new(&format!("http://{free}"), key, Limits::default())
+        Proxy::new(&format!("http://{free}"), None, key, Limits::default())
     }
 
     #[tokio::test]

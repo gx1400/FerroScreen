@@ -569,7 +569,7 @@ mod tests {
         let api = LocalApi::beating(addr, config, false, screen, beat);
         let key = KeySource::File("/nonexistent".into());
         let limits = crate::proxy::Limits::default();
-        let proxy = crate::proxy::Proxy::new(&config.upstream, key, limits);
+        let proxy = crate::proxy::Proxy::new(&config.upstream, None, key, limits);
         tokio::spawn(crate::serve(
             listener,
             api.clone(),
