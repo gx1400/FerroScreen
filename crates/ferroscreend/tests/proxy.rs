@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ferroscreend::key::KeySource;
+use ferroscreend::local_api::LocalApi;
 use ferroscreend::proxy::{Limits, Proxy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -109,7 +110,15 @@ async fn proxy(upstream: &str, paired: bool, limits: Limits) -> (SocketAddr, tem
         .unwrap_or_else(|e| panic!("{e}"));
     let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
     let proxy = Proxy::new(upstream, KeySource::File(file), limits);
-    tokio::spawn(ferroscreend::serve(listener, proxy, std::future::pending()));
+    let config = format!("upstream = \"{upstream}\"\n");
+    let config = ferroscreend::config::parse(&config).unwrap_or_else(|e| panic!("{e:?}"));
+    let local = LocalApi::new(addr, &config, paired, None);
+    tokio::spawn(ferroscreend::serve(
+        listener,
+        local,
+        proxy,
+        std::future::pending(),
+    ));
     (addr, dir)
 }
 
@@ -279,12 +288,16 @@ async fn only_plain_requests_to_the_upstream_are_forwarded() {
     // An ordinary CONNECT has no path, so the gate refuses it first.
     let connect = get(addr, &format!("CONNECT {addr}"), "").await;
     assert_error(&connect, 400, "path_not_canonical");
-    for local in ["/_ferroscreen", "/_ferroscreen/v1/info"] {
-        assert_error(
-            &get(addr, &format!("GET {local}"), "").await,
-            404,
-            "not_found",
-        );
+    // The helper answers its own paths (local-api.md), known or not.
+    for (local, status) in [
+        ("/_ferroscreen", "404"),
+        ("/_ferroscreen/v1/nope", "404"),
+        ("/_ferroscreen/v1/info", "200"),
+    ] {
+        let answer = get(addr, &format!("GET {local}"), "").await;
+        let own = answer.starts_with(&format!("HTTP/1.1 {status} "))
+            && answer.contains("\"source\":\"ferroscreen\"");
+        assert!(own, "{local}: {answer}");
     }
     assert_eq!(
         seen(&seen_by),
@@ -477,9 +490,13 @@ async fn an_open_stream_doesnt_hold_up_a_stop() {
         .unwrap_or_else(|e| panic!("{e}"));
     let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
     let key = KeySource::File("/nonexistent/key".into());
-    let proxy = Proxy::new(&format!("http://{up}"), key, Limits::default());
+    let upstream = format!("http://{up}");
+    let proxy = Proxy::new(&upstream, key, Limits::default());
+    let config = format!("upstream = \"{upstream}\"\n");
+    let config = ferroscreend::config::parse(&config).unwrap_or_else(|e| panic!("{e:?}"));
+    let local = LocalApi::new(addr, &config, false, None);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(ferroscreend::serve(listener, proxy, async {
+    let server = tokio::spawn(ferroscreend::serve(listener, local, proxy, async {
         let _ = stopped.await;
     }));
     let (_stream, answer) = open(addr, "GET /events", "\r\n", "data: one\n\n").await;

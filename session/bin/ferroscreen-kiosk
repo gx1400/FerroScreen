@@ -77,8 +77,9 @@ fi
 # --noerrdialogs are what both test beds ran (#14). The two --disable flags
 # keep Chromium from calling home (FS-NFR-11). Only flags Chromium supports
 # belong here: some others put a yellow warning bar on the screen.
-# The managed policy that locks the browser down further is #16; it is a
-# file under /etc/chromium/policies/managed/, not a flag.
+# The managed policy that locks the browser down further (#16) is a file,
+# session/chromium/ferroscreen.json, not a flag. kiosk.bats pins this list:
+# a new flag has to be added there too (FS-SR-21).
 exec "$chromium" \
   --kiosk \
   --ozone-platform=wayland \

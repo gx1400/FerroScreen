@@ -50,6 +50,33 @@ teardown() {
   ! grep -Eq -- '--(host-resolver-rules|no-sandbox|disable-web-security|ignore-certificate-errors|disable-infobars)' "$ARGS_FILE"
 }
 
+@test "keeps Chromium's sandbox and opens no debugging port (FS-SR-21)" {
+  run "$kiosk"
+  [ "$status" -eq 0 ]
+  # A plain `! grep` only counts as the last line of a test, hence `run`.
+  for flags in \
+    'no-sandbox|disable-(setuid|seccomp-filter|namespace|gpu)-sandbox|disable-web-security' \
+    'remote-debugging-(port|pipe|address)|remote-allow-origins|auto-open-devtools-for-tabs' \
+    'disable-site-isolation-trials|allow-running-insecure-content|load-extension|enable-automation'; do
+    run grep -E -- "--($flags)" "$ARGS_FILE"
+    [ "$status" -eq 1 ]
+  done
+}
+
+@test "passes exactly the flags listed here: a new one needs a look at FS-SR-21" {
+  run "$kiosk"
+  [ "$status" -eq 0 ]
+  want='--kiosk
+--ozone-platform=wayland
+--no-first-run
+--noerrdialogs
+--password-store=basic
+--disable-background-networking
+--disable-component-update
+--app=http://127.0.0.1:7391/screen'
+  [ "$(cat "$ARGS_FILE")" = "$want" ]
+}
+
 @test "takes another loopback URL from FERROSCREEN_KIOSK_URL" {
   FERROSCREEN_KIOSK_URL='http://127.0.0.1:7400/screen' run "$kiosk"
   [ "$status" -eq 0 ]
