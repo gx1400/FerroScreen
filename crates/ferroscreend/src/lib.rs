@@ -7,6 +7,7 @@ pub mod config;
 pub mod display;
 pub mod gate;
 pub mod key;
+pub mod local_api;
 pub mod proxy;
 
 use std::ffi::OsString;
@@ -24,6 +25,7 @@ use tokio::net::TcpListener;
 use crate::config::Config;
 use crate::display::Screen;
 use crate::key::KeySource;
+use crate::local_api::LocalApi;
 use crate::proxy::Proxy;
 
 /// Where display backends are looked for: the backlight class dir, and
@@ -171,24 +173,32 @@ pub async fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
 }
 
 /// The routes on the proxy origin, all behind the request gate (FS-SR-7, 8,
-/// 10). `own` is the listener's bound address. Besides the health check,
-/// whatever passes the gate is forwarded to the upstream.
-pub fn router(own: SocketAddr, proxy: Arc<Proxy>) -> Router {
+/// 10): a health check and the local API (#11). Whatever else passes the
+/// gate is forwarded to the upstream.
+pub fn router(local: LocalApi, proxy: Arc<Proxy>) -> Router {
+    let own = local.own();
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .fallback(proxy::forward)
         .with_state(proxy)
+        .merge(local_api::routes(local))
         .layer(axum::middleware::from_fn_with_state(own, gate::layer))
 }
 
-/// Serves until `shutdown` resolves.
+/// Serves until `shutdown` resolves. `local` must be made for the
+/// listener's bound address.
 pub async fn serve(
     listener: TcpListener,
+    local: LocalApi,
     proxy: Arc<Proxy>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
+    if local.own() != listener.local_addr()? {
+        let msg = "the local API was made for another address";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+    }
     // The gate needs the peer address, so the service is made per connection.
-    let app = router(listener.local_addr()?, proxy);
+    let app = router(local, proxy);
     let app = app.into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
@@ -202,6 +212,7 @@ pub async fn run(
     host: &DisplayHost,
 ) -> io::Result<()> {
     let (source, state) = KeySource::select(&config.key_file, credentials_dir).describe();
+    let paired = state == Ok("ok");
     let state = state.map_or_else(|e| e, str::to_owned);
     let msg = format!(
         "config loaded upstream={} key_source=\"{source}\" key={state}",
@@ -216,9 +227,13 @@ pub async fn run(
         tracing::warn!("an https upstream can't be reached yet: requests get 502");
     }
     let listener = bind(config.listen).await?;
-    let msg = format!("listening addr={}", listener.local_addr()?);
+    let own = listener.local_addr()?;
+    let msg = format!("listening addr={own}");
     tracing::info!("{msg}");
-    serve(listener, proxy, shutdown_signal()).await?;
+    // A broken backend was reported above; the screen runs without one.
+    let screen = host.select(&config).ok().flatten().map(Arc::from);
+    let local = LocalApi::new(own, &config, paired, screen);
+    serve(listener, local, proxy, shutdown_signal()).await?;
     tracing::info!("stopped");
     Ok(())
 }
@@ -243,6 +258,12 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A local API with no display backend, for a listener on `own`.
+    fn local(own: SocketAddr) -> LocalApi {
+        let config = config::parse("upstream = \"http://a\"\n").unwrap_or_else(|e| panic!("{e:?}"));
+        LocalApi::new(own, &config, false, None)
+    }
 
     async fn get(addr: SocketAddr, path: &str) -> String {
         send(addr, &format!("GET {path}"), &format!("Host: {addr}")).await
@@ -280,8 +301,15 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("{e}"));
         let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+        let other = "127.0.0.1:1".parse().unwrap_or_else(|e| panic!("{e}"));
+        let wrong = serve(listener, local(other), dead_proxy(), std::future::pending()).await;
+        assert_eq!(
+            wrong.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        let listener = bind(addr).await.unwrap_or_else(|e| panic!("{e}"));
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(serve(listener, dead_proxy(), async {
+        let server = tokio::spawn(serve(listener, local(addr), dead_proxy(), async {
             let _ = rx.await;
         }));
         let health = get(addr, "/healthz").await;
@@ -306,7 +334,12 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("{e}"));
         let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
-        let server = tokio::spawn(serve(listener, dead_proxy(), std::future::pending()));
+        let server = tokio::spawn(serve(
+            listener,
+            local(addr),
+            dead_proxy(),
+            std::future::pending(),
+        ));
         let host = format!("Host: {addr}");
         let own = format!("{host}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: same-origin");
         let evil = format!("{host}\r\nOrigin: http://evil.example\r\nSec-Fetch-Site: cross-site");

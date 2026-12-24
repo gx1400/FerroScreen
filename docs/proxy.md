@@ -4,7 +4,8 @@ The kiosk browser loads everything from `ferroscreend` on `listen` (default `127
 forwards to FerroSpot with the screen key added ([#10](https://github.com/gx1400/FerroScreen/issues/10)). Before a
 request is forwarded or the key is read, it passes the gate (FS-FR-11; FS-SR-7, 8 and 10 of
 [`security.md`](security.md)). The code is `crates/ferroscreend/src/gate.rs`; forwarding is `proxy.rs`,
-[described below](#forwarding).
+[described below](#forwarding). Paths below `/_ferroscreen/` are never forwarded; the helper answers them itself
+([local-api.md](local-api.md)).
 
 ## The checks, in order
 
