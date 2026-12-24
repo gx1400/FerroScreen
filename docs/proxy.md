@@ -82,9 +82,12 @@ helper.
 
 - **Only to the configured host and port.** Each request gets a new connection there. The helper follows no redirect:
   a `3xx` goes back to the browser as it is (FS-SR-3).
-- **An `https` upstream isn't reachable yet** and gets `502`. The key is never sent in the clear to a server that was
-  configured as `https`. An upstream with a path is forwarded as described, but hasn't been tried against a FerroSpot
-  set up that way.
+- **An `https` upstream's certificate is always checked** (FS-SR-4), against the system's CAs or the pinned
+  `upstream_ca_file` ([config.md](config.md#an-https-upstream)); no setting turns the check off. The TLS handshake
+  ends before the request is written, so a certificate that isn't accepted, or any other handshake failure, sends
+  nothing: no request and no key. Without usable CAs the helper doesn't connect at all. The key is never sent in
+  the clear to a server that was configured as `https`. TLS is 1.2 or 1.3 by rustls, HTTP/1.1 only.
+- An upstream with a path is forwarded as described, but hasn't been tried against a FerroSpot set up that way.
 - **No `CONNECT`, no `TRACE` and no protocol upgrade.** An ordinary `CONNECT host:port` has no path, so the gate
   refuses it with `400`; `TRACE`, a request with `Upgrade` and any other `CONNECT` get `501`, before the key is read.
   `TRACE` is refused because an upstream that echoes it would send the key back to the caller (FS-SR-2). Hop-by-hop
@@ -122,7 +125,7 @@ Hitting a bound gives an error at once; nothing queues in the helper (FS-SR-11).
 | Request body | 1 MiB | `413` |
 | Requests being forwarded at once | 32 | `503` |
 | Event streams open at once | 4 | `503` |
-| Connecting to the upstream | 5 s | `504` |
+| Connecting to the upstream, the TLS handshake included | 5 s | `504` |
 | Until the answer's status and headers | 30 s | `504` |
 | The answer's status line and headers | about 64 KiB: the size of the read buffer, so a head somewhat over it can still pass | `502` |
 | Between two pieces of a body | 30 s | the answer is cut off |
@@ -147,11 +150,13 @@ The same JSON body as a refusal, with fixed text. Page loads get these too until
 | `404` | `not_found` | A `/_ferroscreen` path the helper doesn't have |
 | `413` | `body_too_large` | The request body is over the bound |
 | `501` | `not_forwarded` | `TRACE`, a request with `Upgrade`, or a `CONNECT` the gate let through |
-| `502` | `upstream_https` | The upstream is `https` |
+| `502` | `upstream_certificate` | An `https` upstream's certificate wasn't accepted: unknown CA, another host's, expired or not yet valid |
+| `502` | `upstream_tls` | The TLS handshake failed for another reason (for example plain HTTP on that port), or the CA file can't be used |
 | `502` | `upstream_unreachable` | The connection was refused or the name didn't resolve |
 | `502` | `upstream_bad_answer` | The answer wasn't HTTP, its headers were over the bound, or it tried to switch protocols |
 | `503` | `too_busy` | Too many requests or event streams are open |
 | `504` | `upstream_timeout` | Connecting or the answer's headers took too long |
 
 A failed request is logged with its method, path and `error`, never the query, a header or a body (FS-SR-12): at
-`warn` for a `5xx`, at `debug` otherwise.
+`warn` for a `5xx`, at `debug` otherwise. A failed TLS handshake adds one `warn` line with rustls's reason, cut to
+200 characters and without control characters, since it can quote the certificate.

@@ -22,8 +22,9 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:7391";
 pub const DEFAULT_KEY_FILE: &str = "/var/lib/ferroscreen/key";
 const MAX_SCREEN_NAME: usize = 64;
 const MAX_DEVICE_NAME: usize = 64;
-const KNOWN_KEYS: [&str; 6] = [
+const KNOWN_KEYS: [&str; 7] = [
     "upstream",
+    "upstream_ca_file",
     "listen",
     "screen_name",
     "key_file",
@@ -36,6 +37,9 @@ const KNOWN_KEYS: [&str; 6] = [
 pub struct Config {
     /// `FerroSpot` or hub base URL, `http` or `https`, without a trailing `/`.
     pub upstream: String,
+    /// Absolute path of a PEM file: the only CA certificates an `https`
+    /// upstream is checked against. The system roots when unset.
+    pub upstream_ca_file: Option<PathBuf>,
     /// Always a loopback address.
     pub listen: SocketAddr,
     pub screen_name: Option<String>,
@@ -120,6 +124,18 @@ pub fn parse(src: &str) -> Result<Config, Vec<ConfigError>> {
         }
         Some(v) => check(src, v, &mut errors, validate_upstream),
     };
+    let upstream_ca_file = get("upstream_ca_file").and_then(|v| {
+        let file = check(src, v, &mut errors, validate_ca_file);
+        // A pin that does nothing would look like protection.
+        if upstream
+            .as_ref()
+            .is_some_and(|u| !u.starts_with("https://"))
+        {
+            let msg = "`upstream_ca_file` needs an https `upstream`";
+            errors.push(ConfigError::at(src, Some(v.1), msg));
+        }
+        file
+    });
     let listen = match get("listen") {
         None => DEFAULT_LISTEN.parse().ok(),
         Some(v) => check(src, v, &mut errors, validate_listen),
@@ -138,6 +154,7 @@ pub fn parse(src: &str) -> Result<Config, Vec<ConfigError>> {
     match (upstream, listen, key_file) {
         (Some(upstream), Some(listen), Some(key_file)) if errors.is_empty() => Ok(Config {
             upstream,
+            upstream_ca_file,
             listen,
             screen_name,
             key_file,
@@ -356,6 +373,14 @@ fn validate_output(s: &str) -> Result<String, String> {
     Ok(s.to_owned())
 }
 
+fn validate_ca_file(s: &str) -> Result<PathBuf, String> {
+    let p = PathBuf::from(s);
+    if !p.is_absolute() {
+        return Err("`upstream_ca_file` must be an absolute path".into());
+    }
+    Ok(p)
+}
+
 fn validate_key_file(s: &str) -> Result<PathBuf, String> {
     let p = PathBuf::from(s);
     if !p.is_absolute() {
@@ -555,6 +580,25 @@ mod tests {
         ] {
             assert_eq!(validate_upstream(good), Ok(out.into()));
         }
+    }
+
+    #[test]
+    fn a_pinned_ca_is_an_absolute_path_for_an_https_upstream() {
+        let c = parse("upstream = \"https://a\"\nupstream_ca_file = \"/etc/ferroscreen/ca.pem\"\n");
+        let c = c.unwrap_or_else(|e| panic!("{e:?}"));
+        let pinned = PathBuf::from("/etc/ferroscreen/ca.pem");
+        assert_eq!(c.upstream_ca_file, Some(pinned));
+        let c = parse("upstream = \"https://a\"\n").unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(c.upstream_ca_file, None);
+        assert_eq!(
+            errs("upstream = \"https://a\"\nupstream_ca_file = \"ca.pem\"\n"),
+            ["line 2: `upstream_ca_file` must be an absolute path"]
+        );
+        assert_eq!(
+            errs("upstream = \"http://a\"\nupstream_ca_file = \"/ca.pem\"\n"),
+            ["line 2: `upstream_ca_file` needs an https `upstream`"]
+        );
+        assert!(!is_secret_name("upstream_ca_file"));
     }
 
     #[test]

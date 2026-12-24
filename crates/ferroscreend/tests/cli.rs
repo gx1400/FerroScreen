@@ -147,6 +147,36 @@ fn check_config_fails_on_errors() {
 }
 
 #[test]
+fn check_config_fails_on_a_pinned_ca_it_cant_use() {
+    let (d, cfg) = setup("");
+    let ca = d.path().join("ca.pem").display().to_string();
+    let https = format!("upstream = \"https://hub.example\"\nupstream_ca_file = \"{ca}\"\n");
+    std::fs::write(&cfg, https).unwrap_or_else(|e| panic!("{e}"));
+    let out = run(&["--check-config", "--config", &cfg]);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains(&format!("tls: pinned CA file {ca}: No such file")),
+        "{stdout}"
+    );
+    let last = "error: the https upstream's certificate can't be checked\n";
+    assert!(stdout.ends_with(last), "{stdout}");
+
+    // Without a pin it is the system's bundle, on a box that has one.
+    if Path::new(ferroscreend::tls::SYSTEM_ROOTS).exists() {
+        let https = "upstream = \"https://hub.example\"\n";
+        std::fs::write(&cfg, https).unwrap_or_else(|e| panic!("{e}"));
+        let out = run(&["--check-config", "--config", &cfg]);
+        let stdout = text(&out.stdout);
+        let roots = format!("tls: system roots {} (", ferroscreend::tls::SYSTEM_ROOTS);
+        assert!(
+            stdout.contains(&roots) && stdout.ends_with("ok\n"),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
 fn daemon_refuses_a_non_loopback_listen_address() {
     let (_d, cfg) = setup("listen = \"0.0.0.0:7391\"\n");
     let out = run(&["--config", &cfg]);

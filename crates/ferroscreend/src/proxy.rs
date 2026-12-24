@@ -8,6 +8,8 @@
 //!   FS-SR-9).
 //! - One connection per request, to the configured host and port. Nothing
 //!   here follows a redirect: a `3xx` goes back as it is (FS-SR-3).
+//! - An `https` upstream's certificate is checked before anything is
+//!   written to it ([`crate::tls`], FS-SR-4).
 //! - No `CONNECT`, no `TRACE`, no protocol upgrade, hop-by-hop headers
 //!   removed both ways.
 //! - Bodies are streamed, never collected, so the event stream passes through
@@ -17,6 +19,7 @@
 //!   the path and the reason only (FS-SR-12).
 
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,12 +31,14 @@ use axum::response::Response;
 use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::gate;
 use crate::key::KeySource;
+use crate::tls::{self, Trust};
 
 /// The helper's own pages and API (#11). Never forwarded.
 const LOCAL: &str = "/_ferroscreen";
@@ -73,7 +78,7 @@ const NOT_SENT_DOWN: [&str; 2] = ["set-cookie", "set-cookie2"];
 /// The bounds on what the page can hold open or queue (FS-SR-11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Connecting to the upstream.
+    /// Connecting to the upstream, the TLS handshake included.
     pub connect: Duration,
     /// From sending the request to the answer's status and headers.
     pub headers: Duration,
@@ -127,7 +132,8 @@ pub enum Failure {
     NotForwarded,
     TooLarge,
     Busy,
-    NoTls,
+    Certificate,
+    Tls,
     Unreachable,
     Timeout,
     BadAnswer,
@@ -146,7 +152,8 @@ impl Failure {
             Self::TooLarge => (S::PAYLOAD_TOO_LARGE, "body_too_large", "The request is too large for a screen."),
             Self::Busy => (S::SERVICE_UNAVAILABLE, "too_busy", "FerroScreen has too many requests open."),
             Self::Timeout => (S::GATEWAY_TIMEOUT, "upstream_timeout", "FerroSpot took too long to answer."),
-            Self::NoTls => (S::BAD_GATEWAY, "upstream_https", "FerroScreen can't reach an https FerroSpot yet."),
+            Self::Certificate => (S::BAD_GATEWAY, "upstream_certificate", "FerroSpot's certificate wasn't accepted."),
+            Self::Tls => (S::BAD_GATEWAY, "upstream_tls", "A secure connection to FerroSpot couldn't be set up."),
             Self::Unreachable => (S::BAD_GATEWAY, "upstream_unreachable", "FerroScreen can't reach FerroSpot."),
             Self::BadAnswer => (S::BAD_GATEWAY, "upstream_bad_answer", "FerroSpot's answer couldn't be passed on."),
         };
@@ -157,7 +164,6 @@ impl Failure {
 /// The configured upstream, taken apart once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Upstream {
-    https: bool,
     /// `host[:port]` as configured: the `Host` header `FerroSpot` checks.
     authority: String,
     /// `host:port` to connect to.
@@ -181,7 +187,6 @@ impl Upstream {
             (None, false) => format!("{authority}:80"),
         };
         Self {
-            https,
             authority: authority.to_owned(),
             connect,
             base: base.trim_end_matches('/').to_owned(),
@@ -193,6 +198,8 @@ impl Upstream {
 #[derive(Debug)]
 pub struct Proxy {
     upstream: Upstream,
+    /// For an `https` upstream. Without usable roots nothing is sent.
+    tls: Option<Result<Trust, String>>,
     key: KeySource,
     limits: Limits,
     in_flight: Arc<Semaphore>,
@@ -200,12 +207,19 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    /// `upstream` is the config's validated URL. The key is read from `key`
-    /// for each request, so a screen paired later (#24) needs no restart.
+    /// `upstream` is the config's validated URL, and `ca_file` its pinned
+    /// CA, read here once. The key is read from `key` for each request, so
+    /// a screen paired later (#24) needs no restart.
     #[must_use]
-    pub fn new(upstream: &str, key: KeySource, limits: Limits) -> Arc<Self> {
+    pub fn new(
+        upstream: &str,
+        ca_file: Option<&Path>,
+        key: KeySource,
+        limits: Limits,
+    ) -> Arc<Self> {
         Arc::new(Self {
             upstream: Upstream::parse(upstream),
+            tls: Trust::for_upstream(upstream, ca_file),
             key,
             limits,
             in_flight: Arc::new(Semaphore::new(limits.in_flight)),
@@ -218,10 +232,11 @@ impl Proxy {
         &self.limits
     }
 
-    /// Whether the upstream is `https`, which this part can't reach yet.
+    /// What an `https` upstream is checked against, or why it can't be.
     #[must_use]
-    pub fn needs_tls(&self) -> bool {
-        self.upstream.https
+    pub fn trust(&self) -> Option<Result<&str, &str>> {
+        let trust = self.tls.as_ref()?.as_ref();
+        Some(trust.map(Trust::summary).map_err(String::as_str))
     }
 
     async fn call(&self, request: Request) -> Result<Response, Failure> {
@@ -238,10 +253,10 @@ impl Proxy {
         {
             return Err(Failure::NotForwarded);
         }
-        // Before the key is read: it never goes out in the clear to a server
-        // that was configured as https.
-        if self.upstream.https {
-            return Err(Failure::NoTls);
+        // Before the key is read: with no roots to check the certificate
+        // against, nothing goes out.
+        if matches!(self.tls, Some(Err(_))) {
+            return Err(Failure::Tls);
         }
         let declared = parts.headers.get(header::CONTENT_LENGTH);
         let declared = declared.and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
@@ -325,15 +340,35 @@ impl Proxy {
     /// One new connection to the configured host and port, and one request on
     /// it. There is no pool, so the key can't ride a connection to anywhere
     /// else.
-    async fn send(&self, request: hyper::Request<Limited<Body>>) -> Result<Answer, Failure> {
+    async fn send(&self, request: Outgoing) -> Result<Answer, Failure> {
+        let deadline = Instant::now() + self.limits.connect;
         let connecting = TcpStream::connect(&self.upstream.connect);
-        let stream = timeout(self.limits.connect, connecting).await;
+        let stream = timeout_at(deadline, connecting).await;
         let stream = stream.map_err(|_| Failure::Timeout)?;
         let stream = stream.map_err(|_| Failure::Unreachable)?;
         let _ = stream.set_nodelay(true);
+        match &self.tls {
+            None => self.exchange(stream, request).await,
+            Some(Err(_)) => Err(Failure::Tls),
+            Some(Ok(trust)) => {
+                // The request, and the key in it, is written only after
+                // the handshake: a certificate that isn't accepted sends
+                // nothing (FS-SR-4).
+                let stream = timeout_at(deadline, trust.connect(stream)).await;
+                let stream = stream.map_err(|_| Failure::Timeout)?;
+                let stream = stream.map_err(|e| tls_failure(&e))?;
+                self.exchange(stream, request).await
+            }
+        }
+    }
+
+    async fn exchange<I>(&self, io: I, request: Outgoing) -> Result<Answer, Failure>
+    where
+        I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
             .max_buf_size(self.limits.head)
-            .handshake(TokioIo::new(stream))
+            .handshake(TokioIo::new(io))
             .await
             .map_err(|_| Failure::BadAnswer)?;
         // Ends when the answer's body is finished or dropped.
@@ -347,6 +382,25 @@ impl Proxy {
             }
         };
         sent.map_err(failure)
+    }
+}
+
+/// Why the handshake failed. The log line holds rustls's reason, which can
+/// quote the certificate, so it is cut and stripped of control characters
+/// (FS-SR-12).
+fn tls_failure(error: &io::Error) -> Failure {
+    let reason = error.to_string();
+    let reason: String = reason
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    let msg = format!("upstream TLS handshake failed: {reason}");
+    tracing::warn!("{msg}");
+    if tls::refused_certificate(error) {
+        Failure::Certificate
+    } else {
+        Failure::Tls
     }
 }
 
@@ -396,6 +450,7 @@ impl Relay {
     }
 }
 
+type Outgoing = hyper::Request<Limited<Body>>;
 type Answer = hyper::Response<Incoming>;
 
 /// Removes the hop-by-hop headers, and any header `Connection` names.
@@ -455,16 +510,16 @@ mod tests {
     fn the_upstream_url_is_taken_apart() {
         #[rustfmt::skip]
         let cases = [
-            ("http://ferrospot.local", false, "ferrospot.local", "ferrospot.local:80", ""),
-            ("http://127.0.0.1:8080", false, "127.0.0.1:8080", "127.0.0.1:8080", ""),
-            ("https://hub.example/spot/a", true, "hub.example", "hub.example:443", "/spot/a"),
-            ("http://[::1]", false, "[::1]", "[::1]:80", ""),
-            ("https://[fd00::2]:8443/x", true, "[fd00::2]:8443", "[fd00::2]:8443", "/x"),
+            ("http://ferrospot.local", "ferrospot.local", "ferrospot.local:80", ""),
+            ("http://127.0.0.1:8080", "127.0.0.1:8080", "127.0.0.1:8080", ""),
+            ("https://hub.example/spot/a", "hub.example", "hub.example:443", "/spot/a"),
+            ("http://[::1]", "[::1]", "[::1]:80", ""),
+            ("https://[fd00::2]:8443/x", "[fd00::2]:8443", "[fd00::2]:8443", "/x"),
         ];
-        for (url, https, authority, connect, base) in cases {
+        for (url, authority, connect, base) in cases {
             let u = Upstream::parse(url);
-            let got = (u.https, &*u.authority, &*u.connect, &*u.base);
-            assert_eq!(got, (https, authority, connect, base), "{url}");
+            let got = (&*u.authority, &*u.connect, &*u.base);
+            assert_eq!(got, (authority, connect, base), "{url}");
         }
     }
 }
