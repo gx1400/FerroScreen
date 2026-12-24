@@ -209,7 +209,7 @@ launcher** (through a stand-in that added `--no-sandbox`, which a root user in a
 - With the policy, 10 minutes idle: `outbound-check.sh` passed; without it, it failed within a minute.
 - With the policy, a page that loads images from `1.1.1.1`, `[::1]`, `127.0.0.2` and a link-local address and fetches
   an outside site: nothing left the box and the two other loopback addresses weren't reached, while its own origin
-  loaded. Without the proxy setting, all of them were reached.
+  loaded. Without the proxy setting, `1.1.1.1`, the outside site and both other loopback addresses were reached.
 - `--remote-debugging-port=9222` added by hand: refused ("disallowed by the system admin"), nothing listened.
 - Headless, which only starts without the developer-tools policy, so with the rest of the file:
   `http://127.0.0.1:7392`, `http://localhost:7391`, `file:`, `data:` and `https:` URLs were blocked by the policy
