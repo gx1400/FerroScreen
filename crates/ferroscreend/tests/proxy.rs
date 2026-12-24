@@ -56,6 +56,16 @@ async fn upstream_connection(mut s: TcpStream, seen: Seen) {
     };
     let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
     seen.lock().unwrap_or_else(|e| panic!("{e}")).push(request);
+    if let Some(kind) = path.strip_prefix("/drip/") {
+        // One byte every 50 ms, without end: only a whole-body limit cuts it.
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/{kind}\r\n\r\n");
+        let mut sent = s.write_all(head.as_bytes()).await;
+        while sent.is_ok() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sent = s.write_all(b"x").await;
+        }
+        return;
+    }
     let big = format!("HTTP/1.1 200 OK\r\nX-Big: {}\r\n\r\n", "a".repeat(400_000));
     let answer = match path.as_str() {
         "/hang" => "",
@@ -369,6 +379,67 @@ async fn time_limits_end_a_call() {
         quiet.contains("data: one") && !quiet.ends_with("0\r\n\r\n"),
         "{quiet}"
     );
+}
+
+#[tokio::test]
+async fn a_whole_body_is_cut_but_not_the_event_stream() {
+    let limits = Limits {
+        total: Duration::from_millis(300),
+        idle: Duration::from_secs(10),
+        stream_idle: Duration::from_secs(10),
+        ..Limits::default()
+    };
+    let (addr, _up, _seen, _dir) = bounded(limits).await;
+    let started = std::time::Instant::now();
+    let cut = get(addr, "GET /drip/plain", "").await;
+    assert!(started.elapsed() < Duration::from_secs(2), "{cut}");
+    assert!(
+        cut.starts_with("HTTP/1.1 200") && cut.contains('x') && !cut.ends_with("0\r\n\r\n"),
+        "{cut}"
+    );
+    // The same drip as an event stream is still open after the limit.
+    let (mut stream, _) = open(addr, "GET /drip/event-stream", "\r\n", "\r\n\r\n").await;
+    let mut chunk = [0u8; 256];
+    let reading = async { while stream.read(&mut chunk).await.is_ok_and(|n| n > 0) {} };
+    let open_still = tokio::time::timeout(Duration::from_millis(1200), reading).await;
+    assert!(open_still.is_err(), "the event stream was cut");
+}
+
+/// A connection that sends nothing. It holds a slot until it closes.
+async fn idle(addr: SocketAddr) -> TcpStream {
+    let s = TcpStream::connect(addr).await;
+    let s = s.unwrap_or_else(|e| panic!("{e}"));
+    // Time for the proxy to accept it, so it holds the slot first.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    s
+}
+
+#[tokio::test]
+async fn connections_are_counted_and_an_idle_one_is_closed() {
+    let limits = Limits {
+        connections: 1,
+        ..Limits::default()
+    };
+    let (addr, _up, _seen, _dir) = bounded(limits).await;
+    let first = idle(addr).await;
+    let second = tokio::spawn(async move { get(addr, "GET /api/v1/status", "").await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!second.is_finished(), "a second connection got an answer");
+    drop(first);
+    let answer = second.await.unwrap_or_else(|e| panic!("{e}"));
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    // With nothing read or written for the quiet limit, the slot comes back.
+    let quiet = Limits {
+        quiet: Duration::from_millis(300),
+        ..limits
+    };
+    let (addr, _up, _seen, _dir) = bounded(quiet).await;
+    let mut first = idle(addr).await;
+    let answer = get(addr, "GET /api/v1/status", "").await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let mut chunk = [0u8; 16];
+    let closed = first.read(&mut chunk).await;
+    assert!(closed.is_err() || closed.is_ok_and(|n| n == 0));
 }
 
 #[tokio::test]

@@ -4,6 +4,7 @@
 //! forwards what passes the request gate to `FerroSpot` (#10).
 
 pub mod config;
+pub mod conn;
 pub mod display;
 pub mod gate;
 pub mod key;
@@ -20,6 +21,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::get;
+use axum::serve::ListenerExt as _;
 use tokio::net::TcpListener;
 
 use crate::config::Config;
@@ -192,8 +194,14 @@ pub async fn serve(
     proxy: Arc<Proxy>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
+    let own = listener.local_addr()?;
+    let limits = proxy.limits();
+    let listener = conn::Bounded::new(listener, limits.connections, limits.quiet);
+    // axum offers the peer address for a `TapIo` listener, so this one is
+    // tapped with nothing to do.
+    let listener = listener.tap_io(|_: &mut conn::Conn| {});
     // The gate needs the peer address, so the service is made per connection.
-    let app = router(listener.local_addr()?, proxy);
+    let app = router(own, proxy);
     let app = app.into_make_service_with_connect_info::<SocketAddr>();
     let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {

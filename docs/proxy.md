@@ -4,7 +4,7 @@ The kiosk browser loads everything from `ferroscreend` on `listen` (default `127
 forwards to FerroSpot with the screen key added ([#10](https://github.com/gx1400/FerroScreen/issues/10)). Before a
 request is forwarded or the key is read, it passes the gate (FS-FR-11; FS-SR-7, 8 and 10 of
 [`security.md`](security.md)). The code is `crates/ferroscreend/src/gate.rs`; forwarding is `proxy.rs`,
-[described below](#forwarding).
+[described below](#forwarding), and the bounds on connections are `conn.rs`.
 
 ## The checks, in order
 
@@ -110,10 +110,14 @@ Nothing FerroSpot would accept (FS-SR-2, FS-SR-9).
 
 ### Bounds
 
-Hitting a bound gives an error at once; nothing queues (FS-SR-11). The values are fixed in code (`proxy::Limits`).
+Hitting a bound gives an error at once; nothing queues in the helper (FS-SR-11). The values are fixed in code
+(`proxy::Limits`).
 
 | Bound | Value | When hit |
 |---|---|---|
+| Connections to the listener open at once | 64 | the next one waits in the kernel's backlog until one closes |
+| A connection with nothing read or written | 90 s | the connection is closed |
+| Request line and headers | hyper's default: a read buffer of about 408 KiB, at most 100 headers | `431` |
 | Request body | 1 MiB | `413` |
 | Requests being forwarded at once | 32 | `503` |
 | Event streams open at once | 4 | `503` |
@@ -125,6 +129,11 @@ Hitting a bound gives an error at once; nothing queues (FS-SR-11). The values ar
 | Between two pieces of the event stream | 60 s | the stream is cut off, and the page connects again |
 
 FerroSpot sends a heartbeat on the stream every 5 s. When the helper stops, open requests get one second to finish.
+
+- The time limits on a body measure the upstream side. A browser that stops reading holds its slots until its
+  connection has gone 90 s without anything written to it.
+- The event-stream slot is taken when the answer's headers say `text/event-stream`, so a fifth stream reaches FerroSpot
+  before it is refused.
 
 ### Errors
 

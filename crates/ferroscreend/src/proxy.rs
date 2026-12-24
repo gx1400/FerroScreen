@@ -94,6 +94,12 @@ pub struct Limits {
     pub in_flight: usize,
     /// Event streams open at once.
     pub streams: usize,
+    /// Connections to the listener open at once. Past that, new ones wait
+    /// to be accepted.
+    pub connections: usize,
+    /// How long a connection to the listener may go with nothing read or
+    /// written. Above every upstream limit, so it only ends idle ones.
+    pub quiet: Duration,
 }
 
 impl Default for Limits {
@@ -108,6 +114,8 @@ impl Default for Limits {
             head: 64 * 1024,
             in_flight: 32,
             streams: 4,
+            connections: 64,
+            quiet: Duration::from_secs(90),
         }
     }
 }
@@ -203,6 +211,11 @@ impl Proxy {
             in_flight: Arc::new(Semaphore::new(limits.in_flight)),
             streams: Arc::new(Semaphore::new(limits.streams)),
         })
+    }
+
+    #[must_use]
+    pub fn limits(&self) -> &Limits {
+        &self.limits
     }
 
     /// Whether the upstream is `https`, which this part can't reach yet.
