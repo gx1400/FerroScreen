@@ -5,7 +5,8 @@ forwards to FerroSpot with the screen key added. Before a request is forwarded o
 described here ([#10](https://github.com/gx1400/FerroScreen/issues/10), FS-FR-11, and the threat model in
 [#36](https://github.com/gx1400/FerroScreen/issues/36)). The code is `crates/ferroscreend/src/gate.rs`.
 
-Forwarding itself is not built yet: a request that passes the gate gets `404`.
+Forwarding itself is not built yet: a request that passes the gate gets `404`. Paths below `/_ferroscreen/` are never
+forwarded; the helper answers them itself ([local-api.md](local-api.md)).
 
 ## The checks, in order
 
