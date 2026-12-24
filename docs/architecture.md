@@ -56,7 +56,7 @@ SSE stream and a scoped key (decision 1).
 | `ferroscreend` config and key | Reads `ferroscreen.toml` and the key file, refuses a world-readable key | `crates/ferroscreend` | On `main` (#9, [config.md](config.md)). Writing the key: #25 |
 | Request gate | The five checks before anything is forwarded | `gate.rs` | On `main` (#10, [proxy.md](proxy.md)); a request that passes gets `404` for now |
 | Reverse proxy | Forwards to the upstream with the key, SSE passed through | `crates/ferroscreend` | To build (#10) |
-| Local API `/_ferroscreen/v1` | Brightness, screen on/off, night mode and helper events for the page | `crates/ferroscreend` | To build (#11) |
+| Local API `/_ferroscreen/v1` | Brightness, screen on/off, night mode and helper events for the page | `crates/ferroscreend` | Built (#11, [local-api.md](local-api.md)); screen off waits for #19 |
 | Display backends | sysfs backlight, or `wlopm` for HDMI | `display.rs`, `udev/` | On `main` (#18). Blanking and wake: #19. Night mode: #20 |
 | Own stream subscription | Wakes the screen on a call; reloads a dead page | `crates/ferroscreend` | To build (#13) |
 | Built-in pages | "Can't reach FerroSpot" and "This screen was unpaired" | `crates/ferroscreend` | To build (#12) |
