@@ -63,7 +63,7 @@ A drop-in for `ferroscreen-kiosk.service` can set these. The defaults fit the re
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FERROSCREEN_KIOSK_URL` | `http://127.0.0.1:7391/screen` | The page to show. It must be `http://` on a loopback address with a port: the browser only talks to `ferroscreend` (FS-NFR-16). Change it when `listen` in `ferroscreen.toml` changes, together with the two addresses in the policy file. |
+| `FERROSCREEN_KIOSK_URL` | `http://127.0.0.1:7391/screen` | The page to show. It must be `http://` on a loopback address with a port: the browser only talks to `ferroscreend` (FS-NFR-16). Change it when `listen` in `ferroscreen.toml` changes, together with the three addresses in the policy file. |
 | `FERROSCREEN_KIOSK_WAIT` | `30` | Seconds to wait for the helper before the browser starts anyway. `0` doesn't wait. |
 | `FERROSCREEN_CHROMIUM` | `/usr/bin/chromium` | The Chromium binary. |
 
@@ -146,7 +146,7 @@ policy is a file, never a flag.
 |---|---|
 | Only the helper's origin loads: `http://127.0.0.1:7391`. Every other URL typed, linked or opened is refused, including `file:`, `data:`, `chrome:` and `https:` | `URLBlocklist` `["*"]`, `URLAllowlist` |
 | A new tab or window shows the screen, not Chromium's new-tab page (which the block list doesn't cover) | `NewTabPageLocation` |
-| Nothing the browser or the page asks for leaves the box. Every request that isn't for `127.0.0.1` goes to a proxy address where nothing listens, so it fails on the box: images, scripts and `fetch()` calls of the page as well as Chromium's own calls | `ProxySettings`, `QuicAllowed`, `WebRtcIPHandling` |
+| Nothing the browser or the page asks for leaves the box. Every request that isn't for `127.0.0.1:7391` goes to a proxy address where nothing listens, so it fails on the box: images, scripts and `fetch()` calls of the page as well as Chromium's own calls | `ProxySettings`, `QuicAllowed`, `WebRtcIPHandling` |
 | No developer tools, no remote debugging | `DeveloperToolsAvailability` `2`, `RemoteDebuggingAllowed` |
 | No extensions, pop-ups, private windows, guest or extra profiles | `ExtensionInstallBlocklist` `["*"]`, `DefaultPopupsSetting`, `IncognitoModeAvailability`, `BrowserGuestModeEnabled`, `BrowserAddPersonEnabled` |
 | No downloads, file dialogs, file access from the page, or printing | `DownloadRestrictions` `3`, `AllowFileSelectionDialogs`, `DefaultFileSystem…GuardSetting`, `PrintingEnabled` |
@@ -159,11 +159,14 @@ check (`accounts.google.com`). None of the policies here or the launcher's flags
 doesn't help either: it covers pages, not what a page loads, so a hostile page could still fetch from anywhere. With
 the proxy setting both kinds of request end at `127.0.0.1:9`. Port 9 is below 1024, so no program of the kiosk user
 can listen there. `<-loopback>` in the bypass list removes Chromium's built-in exceptions (`localhost`, `[::1]`, the
-rest of `127.0.0.0/8`, link-local addresses), which leaves `127.0.0.1` as the only address reached directly.
+rest of `127.0.0.0/8`, link-local addresses), which leaves the helper's `127.0.0.1:7391` as the only place reached
+directly. The bypass names the port on purpose: bare `127.0.0.1` would let the page reach every service on loopback,
+FerroSpot itself on a screen that runs on the hotspot, past the helper's gate (FS-SR-10, FS-SR-11).
 
-**When the helper listens elsewhere.** The policy names `127.0.0.1:7391` twice and `127.0.0.1` once. If `listen` in
-`ferroscreen.toml` changes, change them with it, and `FERROSCREEN_KIOSK_URL`. The helper-owned origin (FS-SR-15) gets
-its own `URLAllowlist` entry when it is built.
+**When the helper listens elsewhere.** The policy names `127.0.0.1:7391` three times: the allowlist, the new-tab page
+and the bypass. If `listen` in `ferroscreen.toml` changes, change them with it, and `FERROSCREEN_KIOSK_URL`. The
+helper-owned origin (FS-SR-15) needs both its own `URLAllowlist` entry and its own `ProxyBypassList` entry when it is
+built; without the second, its requests go to the dead proxy.
 
 **What isn't in the file.** No policy stops a page from opening a second window on a tap; the window could only show
 the helper's origin. Keyboard shortcuts of the compositor are `labwc/rc.xml`'s job.
@@ -207,9 +210,10 @@ appears in any session file (FS-SR-21); and the outbound check against canned `s
 launcher** (through a stand-in that added `--no-sandbox`, which a root user in a container needs, and a net log):
 
 - With the policy, 10 minutes idle: `outbound-check.sh` passed; without it, it failed within a minute.
-- With the policy, a page that loads images from `1.1.1.1`, `[::1]`, `127.0.0.2` and a link-local address and fetches
-  an outside site: nothing left the box and the two other loopback addresses weren't reached, while its own origin
-  loaded. Without the proxy setting, `1.1.1.1`, the outside site and both other loopback addresses were reached.
+- With the policy, a page that loads images from `1.1.1.1`, `[::1]`, `127.0.0.2`, `127.0.0.1:7401` and a link-local
+  address and fetches an outside site and `127.0.0.1:7401`: nothing left the box and no other loopback listener was
+  reached, while its own origin and an `EventSource` on it loaded. Without the proxy setting, `1.1.1.1`, the outside
+  site and both other loopback addresses were reached; with the bypass as bare `127.0.0.1`, `127.0.0.1:7401` was.
 - `--remote-debugging-port=9222` added by hand: refused ("disallowed by the system admin"), nothing listened.
 - Headless, which only starts without the developer-tools policy, so with the rest of the file:
   `http://127.0.0.1:7392`, `http://localhost:7391`, `file:`, `data:` and `https:` URLs were blocked by the policy

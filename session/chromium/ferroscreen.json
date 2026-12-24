@@ -5,7 +5,7 @@
   "ProxySettings": {
     "ProxyMode": "fixed_servers",
     "ProxyServer": "127.0.0.1:9",
-    "ProxyBypassList": "<-loopback>;127.0.0.1"
+    "ProxyBypassList": "<-loopback>;127.0.0.1:7391"
   },
   "QuicAllowed": false,
   "WebRtcIPHandling": "disable_non_proxied_udp",

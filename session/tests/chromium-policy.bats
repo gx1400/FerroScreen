@@ -85,8 +85,10 @@ EOF
 @test "whatever isn't the helper goes to a proxy address where nothing listens (FS-SR-23)" {
   # Port 9 is below 1024, so no unprivileged program can listen there and
   # play proxy. <-loopback> takes away Chromium's built-in bypass for
-  # localhost, [::1], the rest of 127.0.0.0/8 and link-local addresses.
-  policy_has 'ProxySettings={"ProxyMode":"fixed_servers","ProxyServer":"127.0.0.1:9","ProxyBypassList":"<-loopback>;127.0.0.1"}' \
+  # localhost, [::1], the rest of 127.0.0.0/8 and link-local addresses. The
+  # bypass names the helper's port: bare 127.0.0.1 would let the page reach
+  # every loopback service, FerroSpot's own included (FS-SR-10, 11).
+  policy_has 'ProxySettings={"ProxyMode":"fixed_servers","ProxyServer":"127.0.0.1:9","ProxyBypassList":"<-loopback>;127.0.0.1:7391"}' \
     QuicAllowed=false 'WebRtcIPHandling="disable_non_proxied_udp"'
 }
 
@@ -94,10 +96,11 @@ EOF
   run python3 - "$policy" <<'EOF'
 import json, re, sys
 text = json.dumps(json.load(open(sys.argv[1], encoding="utf-8")))
-hosts = set(re.findall(r"\d+\.\d+\.\d+\.\d+(?::\d+)?", text))
-print(sorted(hosts))
-# The helper's origin, its address in the bypass list, and the dead proxy.
-sys.exit(0 if hosts == {"127.0.0.1:7391", "127.0.0.1", "127.0.0.1:9"} else 1)
+hosts = re.findall(r"\d+\.\d+\.\d+\.\d+(?::\d+)?", text)
+print(hosts)
+# The helper's origin (allowlist, new-tab page, bypass) and the dead proxy;
+# every address carries a port.
+sys.exit(0 if sorted(hosts) == ["127.0.0.1:7391"] * 3 + ["127.0.0.1:9"] else 1)
 EOF
   [ "$status" -eq 0 ]
   run grep -c '://' "$policy"
@@ -110,6 +113,17 @@ EOF
     SearchSuggestEnabled=false DefaultSearchProviderEnabled=false AlternateErrorPagesEnabled=false \
     BrowserNetworkTimeQueriesEnabled=false 'DnsOverHttpsMode="off"' EnableMediaRouter=false \
     PasswordLeakDetectionEnabled=false DefaultBrowserSettingEnabled=false PromotionsEnabled=false
+}
+
+@test "every policy in the file has its value pinned by a test here" {
+  run python3 - "$policy" "$BATS_TEST_FILENAME" <<'EOF'
+import json, re, sys
+pinned = set(re.findall(r"\b([A-Z]\w+)=", open(sys.argv[2], encoding="utf-8").read()))
+loose = sorted(set(json.load(open(sys.argv[1], encoding="utf-8"))) - pinned)
+print(loose)
+sys.exit(1 if loose else 0)
+EOF
+  [ "$status" -eq 0 ]
 }
 
 @test "policy_has notices a missing, a changed and a wrongly typed value" {

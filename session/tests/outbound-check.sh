@@ -15,6 +15,7 @@
 # Name the FerroSpot upstream's IP address, and whatever else the operating
 # system is expected to talk to (the DNS and NTP servers). A screen on the
 # hotspot itself has a loopback upstream and needs no address at all.
+# Addresses are compared as text: write IPv6 ones the way `ss -n` prints them.
 #
 # What it sees: TCP connections and connected UDP sockets of every user, as
 # numbers (no name lookups of its own). A TCP connection to a port this box
