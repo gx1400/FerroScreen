@@ -1,12 +1,11 @@
-# The proxy's request gate
+# The proxy: request gate and forwarding
 
 The kiosk browser loads everything from `ferroscreend` on `listen` (default `127.0.0.1:7391`), and `ferroscreend`
-forwards to FerroSpot with the screen key added. Before a request is forwarded or the key is read, it passes the gate
-described here ([#10](https://github.com/gx1400/FerroScreen/issues/10), FS-FR-11, and the threat model in
-[#36](https://github.com/gx1400/FerroScreen/issues/36)). The code is `crates/ferroscreend/src/gate.rs`.
-
-Forwarding itself is not built yet: a request that passes the gate gets `404`. Paths below `/_ferroscreen/` are never
-forwarded; the helper answers them itself ([local-api.md](local-api.md)).
+forwards to FerroSpot with the screen key added ([#10](https://github.com/gx1400/FerroScreen/issues/10)). Before a
+request is forwarded or the key is read, it passes the gate (FS-FR-11; FS-SR-7, 8 and 10 of
+[`security.md`](security.md)). The code is `crates/ferroscreend/src/gate.rs`; forwarding is `proxy.rs`,
+[described below](#forwarding). Paths below `/_ferroscreen/` are never forwarded; the helper answers them itself
+([local-api.md](local-api.md)).
 
 ## The checks, in order
 
@@ -74,3 +73,58 @@ service restarts, mode switching, link control, logs and the update check.
 | `/api/v1/screens/pair` and below | `POST` | The screen's own pairing (reserved) |
 
 The second table is checked first: it lists what stays allowed inside a refused path.
+
+## Forwarding
+
+What passes the gate goes to `upstream`, with the path and query as the browser sent them (after the upstream's own
+path, if it has one). Two paths are never forwarded: `/healthz`, and `/_ferroscreen` and below, which belong to the
+helper.
+
+- **Only to the configured host and port.** Each request gets a new connection there. The helper follows no redirect:
+  a `3xx` goes back to the browser as it is (FS-SR-3).
+- **An `https` upstream isn't reachable yet** and gets `502`. The key is never sent in the clear to a server that was
+  configured as `https`. An upstream with a path is forwarded as described, but hasn't been tried against a FerroSpot
+  set up that way.
+- **No `CONNECT`, no `TRACE` and no protocol upgrade.** An ordinary `CONNECT host:port` has no path, so the gate
+  refuses it with `400`; `TRACE`, a request with `Upgrade` and any other `CONNECT` get `501`, before the key is read.
+  `TRACE` is refused because an upstream that echoes it would send the key back to the caller (FS-SR-2). Hop-by-hop
+  headers are removed in both directions, and so is any header that `Connection` names.
+- **Bodies are streamed, never collected**, in both directions, and the helper doesn't change their encoding. So the
+  event stream (`text/event-stream`) arrives as FerroSpot sends it, and `Last-Event-ID` goes up like any other header.
+
+### What the browser holds
+
+Nothing FerroSpot would accept (FS-SR-2, FS-SR-9).
+
+| Direction | Removed | Set by the helper |
+|---|---|---|
+| Up | `Authorization`, `Proxy-Authorization`, `Cookie`; `Forwarded`, `X-Forwarded-*`, `X-Real-IP`; `Origin`; `Expect` | `Host`: the upstream's own; `Authorization: Bearer <key>` when there is a key |
+| Down | `Set-Cookie`, `Set-Cookie2` | nothing |
+
+- The key is read for each request, so a screen paired later needs no restart. With no key, or one that can't be used
+  (see [config.md](config.md#the-screen-key)), the request goes without `Authorization`.
+- `Origin` names the helper's listener, which FerroSpot would refuse as another site's. The gate has already checked
+  it. `Sec-Fetch-*` go up unchanged.
+- FerroSpot believes the forwarding headers when they come from a trusted proxy, so the page doesn't get to send
+  them. The helper adds none: FerroSpot sees the helper as the client.
+- The helper can't stop FerroSpot from repeating the key in a body. It sends the key only to the configured upstream.
+
+Sizes, counts and times aren't bounded yet: that is the next part of
+[#10](https://github.com/gx1400/FerroScreen/issues/10) (FS-SR-11).
+
+### Errors
+
+The same JSON body as a refusal, with fixed text. Page loads get these too until the fallback page
+([#12](https://github.com/gx1400/FerroScreen/issues/12)) exists.
+
+| Answer | `error` | Meaning |
+|---|---|---|
+| `400` | `path_not_canonical` | From the gate: also an ordinary `CONNECT host:port`, which has no path |
+| `404` | `not_found` | A `/_ferroscreen` path the helper doesn't have |
+| `501` | `not_forwarded` | `TRACE`, a request with `Upgrade`, or a `CONNECT` the gate let through |
+| `502` | `upstream_https` | The upstream is `https` |
+| `502` | `upstream_unreachable` | The connection was refused or the name didn't resolve |
+| `502` | `upstream_bad_answer` | The answer wasn't HTTP, or it tried to switch protocols |
+
+A failed request is logged with its method, path and `error`, never the query, a header or a body (FS-SR-12): at
+`warn` for a `5xx`, at `debug` otherwise.

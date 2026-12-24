@@ -161,6 +161,13 @@ fn daemon_refuses_a_non_loopback_listen_address() {
 #[test]
 fn daemon_serves_on_loopback_stops_on_sigterm_and_never_logs_the_key() {
     let (_d, cfg) = setup("listen = \"127.0.0.1:0\"\nscreen_name = \"Shack\"\n");
+    // An upstream nothing listens on, so the forwarded request below fails.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let body = std::fs::read_to_string(&cfg).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(&cfg, body.replace("127.0.0.1:8080", &closed.to_string()))
+        .unwrap_or_else(|e| panic!("{e}"));
     let mut child = bin()
         .args(["--config", &cfg])
         .env("FERROSCREEN_LOG", "trace")
@@ -195,6 +202,20 @@ fn daemon_serves_on_loopback_stops_on_sigterm_and_never_logs_the_key() {
         .unwrap_or_else(|e| panic!("{e}"));
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
 
+    // A forwarded request that fails is logged by method, path and reason:
+    // no query and no header (FS-SR-12).
+    let mut s = TcpStream::connect(&addr).unwrap_or_else(|e| panic!("{e}"));
+    let req = format!(
+        "GET /api/v1/status?t=query-marker HTTP/1.1\r\nHost: {addr}\r\nX-Note: header-marker\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut resp = String::new();
+    s.read_to_string(&mut resp)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(resp.starts_with("HTTP/1.1 502"), "{resp}");
+    assert!(!resp.contains(TEST_KEY), "{resp}");
+
     let kill = Command::new("sh")
         .args(["-c", &format!("kill -TERM {}", child.id())])
         .status()
@@ -206,6 +227,8 @@ fn daemon_serves_on_loopback_stops_on_sigterm_and_never_logs_the_key() {
     let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
     assert!(out.status.success(), "{}: {log}", out.status);
     assert!(log.contains("stopped"), "{log}");
+    let failed = "not forwarded method=GET path=/api/v1/status reason=upstream_unreachable";
+    assert!(log.contains(failed) && !log.contains("marker"), "{log}");
     let all = format!("{log}{}", text(&out.stdout));
     assert!(
         !all.contains(TEST_KEY),

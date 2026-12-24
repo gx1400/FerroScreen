@@ -8,8 +8,8 @@ those paths. The code is `crates/ferroscreend/src/local_api.rs`.
 - Everything is under `/_ferroscreen/v1/`. A change that breaks a client gets a new prefix (`/v2`); new fields and new
   capability names may appear under `/v1` at any time, so a client ignores what it doesn't know.
 - Nothing below `/_ferroscreen/` is ever forwarded to FerroSpot. A path that isn't listed here answers `404`. The
-  prefix is matched exactly: `/_FerroScreen/` is not the helper's and is handled like any other path, so it will be
-  forwarded once the [proxy](proxy.md) forwards.
+  prefix is matched exactly: `/_FerroScreen/` is not the helper's and is handled like any other path, so the
+  [proxy](proxy.md) forwards it.
 - Bodies are JSON, in both directions. No answer is cached (`Cache-Control: no-store`). Every JSON body the helper
   sends carries `"source": "ferroscreen"`.
 - The page works without the helper. In a normal browser these paths reach FerroSpot, which answers every path
