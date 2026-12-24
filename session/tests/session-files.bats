@@ -114,6 +114,22 @@ EOF
   [[ "$unit" != *"[Install]"* ]]
 }
 
+@test "the kiosk unit adds no flags or environment of its own (FS-SR-21)" {
+  unit=$(uncommented "$session/systemd/ferroscreen-kiosk.service" hash)
+  # One command, the launcher, with no arguments; its flags are tested in
+  # kiosk.bats. Nothing in the unit reaches Chromium another way.
+  [ "$(printf '%s\n' "$unit" | grep -c '^Exec')" -eq 1 ]
+  [[ "$unit" != *"Environment"* ]]
+}
+
+@test "no session file drops the sandbox or opens a debugging port (FS-SR-21)" {
+  # Every file the installer copies, comments included: the launcher, the
+  # units, the compositor and greeter config and Chromium's policy.
+  run grep -rniE 'no-sandbox|disable-[a-z-]*sandbox|disable-web-security|remote-debugging|remote-allow-origins' \
+    "$session/bin" "$session/systemd" "$session/labwc" "$session/greetd" "$session/chromium"
+  [ "$status" -eq 1 ]
+}
+
 @test "ferroscreend's unit is started only by the session too" {
   unit=$(uncommented "$session/systemd/ferroscreend.service" hash)
   [[ "$unit" != *"[Install]"* ]]
