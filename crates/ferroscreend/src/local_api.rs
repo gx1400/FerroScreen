@@ -9,12 +9,14 @@
 //! key, so no answer can hold it (FS-SR-2). Host actions, the network,
 //! updates, the PIN and pairing never go here (FS-SR-15).
 
+use std::fmt::Write as _;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -23,7 +25,8 @@ use axum::routing::{any, get};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::{Instant, Interval, interval_at};
 
 use crate::config::Config;
 use crate::display::Screen;
@@ -39,6 +42,12 @@ pub const BACKLIGHT_FLOOR: u8 = 10;
 /// The largest request body, in bytes (FS-SR-11). The longest valid one is
 /// under 20.
 pub const MAX_BODY: usize = 256;
+/// Event streams open at once (FS-SR-11). A page holds one.
+pub const MAX_STREAMS: usize = 4;
+/// An event stream with nothing to report sends a `heartbeat` this often,
+/// so the page can tell a quiet helper from a dead one. It is well under
+/// the listener's quiet limit, which would otherwise end the connection.
+pub const HEARTBEAT: Duration = Duration::from_secs(15);
 
 /// Night mode as the page last set it. `Auto` follows the schedule (#20).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +69,7 @@ pub enum ApiError {
     NotAvailable,
     ScreenOffRefused,
     Busy,
+    TooManyStreams,
     Backend,
 }
 
@@ -73,7 +83,7 @@ impl ApiError {
             Self::BadRequest => StatusCode::BAD_REQUEST,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::NotFound | Self::NotAvailable => StatusCode::NOT_FOUND,
-            Self::Busy => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Busy | Self::TooManyStreams => StatusCode::SERVICE_UNAVAILABLE,
             Self::Backend => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -90,6 +100,7 @@ impl ApiError {
             Self::NotAvailable => "not_available",
             Self::ScreenOffRefused => "screen_off_refused",
             Self::Busy => "busy",
+            Self::TooManyStreams => "too_many_streams",
             Self::Backend => "backend_failed",
         }
     }
@@ -104,6 +115,7 @@ impl ApiError {
             Self::NotAvailable => "This screen has no such control.",
             Self::ScreenOffRefused => "The page can't turn the screen off yet.",
             Self::Busy => "The screen is still handling the last request.",
+            Self::TooManyStreams => "Too many event streams are open.",
             Self::Backend => "The screen didn't take the change. See the FerroScreen log.",
         }
     }
@@ -123,15 +135,28 @@ fn reply(status: StatusCode, body: &serde_json::Value) -> Response {
     (status, headers, format!("{body}\n")).into_response()
 }
 
+/// The local state the page is told about on `events`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Live {
+    /// Whether the screen is on, as the helper last read or set it. `None`
+    /// until it has done either.
+    screen: Option<bool>,
+    night: NightMode,
+    paired: bool,
+}
+
 #[derive(Debug)]
 struct Inner {
     own: SocketAddr,
     screen: Option<Arc<dyn Screen>>,
     screen_name: Option<String>,
-    paired: AtomicBool,
-    night: Mutex<NightMode>,
+    /// A watch channel keeps the latest state only, so a stream that isn't
+    /// read holds no queue of changes (FS-SR-11).
+    live: watch::Sender<Live>,
     /// One display call at a time and none waiting (FS-SR-11).
     display: Arc<Semaphore>,
+    streams: Arc<Semaphore>,
+    heartbeat: Duration,
 }
 
 /// The local API's state. Cloning shares it.
@@ -148,13 +173,30 @@ impl LocalApi {
         paired: bool,
         screen: Option<Arc<dyn Screen>>,
     ) -> Self {
+        Self::beating(own, config, paired, screen, HEARTBEAT)
+    }
+
+    /// [`Self::new`] with another heartbeat interval, for the tests.
+    fn beating(
+        own: SocketAddr,
+        config: &Config,
+        paired: bool,
+        screen: Option<Arc<dyn Screen>>,
+        heartbeat: Duration,
+    ) -> Self {
+        let live = Live {
+            screen: None,
+            night: NightMode::Auto,
+            paired,
+        };
         Self(Arc::new(Inner {
             own,
             screen,
             screen_name: config.screen_name.clone(),
-            paired: AtomicBool::new(paired),
-            night: Mutex::new(NightMode::Auto),
+            live: watch::Sender::new(live),
             display: Arc::new(Semaphore::new(1)),
+            streams: Arc::new(Semaphore::new(MAX_STREAMS)),
+            heartbeat,
         }))
     }
 
@@ -165,11 +207,22 @@ impl LocalApi {
 
     /// For pairing (#24), when a key is stored or removed.
     pub fn set_paired(&self, paired: bool) {
-        self.0.paired.store(paired, Ordering::Relaxed);
+        self.update(|live| live.paired = paired);
     }
 
-    fn night(&self) -> std::sync::MutexGuard<'_, NightMode> {
-        self.0.night.lock().unwrap_or_else(PoisonError::into_inner)
+    fn live(&self) -> Live {
+        *self.0.live.borrow()
+    }
+
+    /// Changes the local state. Every open event stream then sends what
+    /// differs from what it sent last; a change to the same value sends
+    /// nothing.
+    fn update(&self, change: impl FnOnce(&mut Live)) {
+        self.0.live.send_if_modified(|live| {
+            let before = *live;
+            change(live);
+            *live != before
+        });
     }
 
     /// Whether a changing request comes from the listener's own page: its
@@ -226,6 +279,7 @@ pub fn routes(api: LocalApi) -> Router {
         .route(&v1("screen"), get(screen).put(set_screen))
         .route(&v1("backlight"), get(backlight).put(set_backlight))
         .route(&v1("night"), get(night).put(set_night))
+        .route(&v1("events"), get(events))
         .route(PREFIX, any(not_found))
         .route(&format!("{PREFIX}/"), any(not_found))
         .route(&format!("{PREFIX}/{{*rest}}"), any(not_found))
@@ -274,7 +328,7 @@ async fn info(State(api): State<LocalApi>) -> Response {
         "source": "ferroscreen",
         "version": env!("CARGO_PKG_VERSION"),
         "screen_name": api.0.screen_name,
-        "paired": api.0.paired.load(Ordering::Relaxed),
+        "paired": api.live().paired,
         // The key's public id and name, once pairing (#24) stores them.
         "key": null,
         "capabilities": {
@@ -317,13 +371,22 @@ struct NightBody {
     mode: NightMode,
 }
 
-fn screen_reply(on: bool) -> Response {
-    let state = if on { "on" } else { "off" };
-    reply(StatusCode::OK, &json!({ "state": state }))
+fn screen_json(on: bool) -> serde_json::Value {
+    json!({ "state": if on { "on" } else { "off" } })
+}
+
+impl LocalApi {
+    /// The answer for a screen state just read back, which also goes to the
+    /// event streams.
+    fn screen_reply(&self, on: bool) -> Response {
+        self.update(|live| live.screen = Some(on));
+        reply(StatusCode::OK, &screen_json(on))
+    }
 }
 
 async fn screen(State(api): State<LocalApi>) -> Result<Response, ApiError> {
-    api.display(|s| s.is_on()).await.map(screen_reply)
+    let on = api.display(|s| s.is_on()).await?;
+    Ok(api.screen_reply(on))
 }
 
 /// Turns the screen on. `off` is refused before the display is touched:
@@ -335,7 +398,7 @@ async fn set_screen(State(api): State<LocalApi>, request: Request) -> Result<Res
         Power::Off => Err(ApiError::ScreenOffRefused),
         Power::On => {
             let done = api.display(|s| s.set_on(true).and_then(|()| s.is_on()));
-            done.await.map(screen_reply)
+            Ok(api.screen_reply(done.await?))
         }
     }
 }
@@ -364,19 +427,98 @@ async fn set_backlight(
 
 /// Night is active when the page turned it on. `auto` stays inactive until
 /// the schedule exists (#20).
-fn night_reply(mode: NightMode) -> Response {
-    let body = json!({ "mode": mode, "active": mode == NightMode::On });
-    reply(StatusCode::OK, &body)
+fn night_json(mode: NightMode) -> serde_json::Value {
+    json!({ "mode": mode, "active": mode == NightMode::On })
 }
 
 async fn night(State(api): State<LocalApi>) -> Response {
-    night_reply(*api.night())
+    reply(StatusCode::OK, &night_json(api.live().night))
 }
 
 async fn set_night(State(api): State<LocalApi>, request: Request) -> Result<Response, ApiError> {
     let mode = body::<NightBody>(request).await?.mode;
-    *api.night() = mode;
-    Ok(night_reply(mode))
+    api.update(|live| live.night = mode);
+    Ok(reply(StatusCode::OK, &night_json(mode)))
+}
+
+/// What a stream sends when nothing changed for [`HEARTBEAT`].
+const BEAT: &str = "event: heartbeat\ndata: {}\n\n";
+
+/// The events that take a stream from `sent` to `now`: each part of the
+/// state that differs, in full. With nothing sent yet that is all of it. The
+/// data of `screen` and `night` is what their `GET` answers.
+fn frames(sent: Option<Live>, now: Live) -> String {
+    let mut out = String::new();
+    let mut event = |name: &str, data: &serde_json::Value| {
+        let _ = write!(out, "event: {name}\ndata: {data}\n\n");
+    };
+    // An unknown screen state (no backend, or not read yet) is not an event.
+    if let Some(on) = now.screen
+        && sent.and_then(|s| s.screen) != Some(on)
+    {
+        event("screen", &screen_json(on));
+    }
+    if sent.map(|s| s.night) != Some(now.night) {
+        event("night", &night_json(now.night));
+    }
+    if sent.map(|s| s.paired) != Some(now.paired) {
+        event("paired", &json!({ "paired": now.paired }));
+    }
+    out
+}
+
+/// One open event stream. It holds its slot until the connection goes away.
+#[derive(Debug)]
+struct Events {
+    live: watch::Receiver<Live>,
+    sent: Option<Live>,
+    beat: Interval,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl Events {
+    /// The next piece of the body: what changed, or a heartbeat when nothing
+    /// did for a while. It ends only when the helper stops.
+    async fn next(mut self) -> Option<(io::Result<String>, Self)> {
+        loop {
+            let now = *self.live.borrow_and_update();
+            let changed = frames(self.sent, now);
+            self.sent = Some(now);
+            if !changed.is_empty() {
+                self.beat.reset();
+                return Some((Ok(changed), self));
+            }
+            tokio::select! {
+                more = self.live.changed() => more.ok()?,
+                _ = self.beat.tick() => return Some((Ok(BEAT.to_owned()), self)),
+            }
+        }
+    }
+}
+
+/// `GET events`: the local state as server-sent events, first all of it and
+/// then each change. Read-only, and bounded: [`MAX_STREAMS`] at once, and a
+/// stream keeps the latest state, not a queue (FS-SR-11).
+async fn events(State(api): State<LocalApi>) -> Result<Response, ApiError> {
+    let slot = Arc::clone(&api.0.streams).try_acquire_owned();
+    let slot = slot.map_err(|_| ApiError::TooManyStreams)?;
+    // So the first events can say whether the screen is on. Read once: later
+    // changes come from `GET` and `PUT screen`. No backend or a busy one
+    // means no `screen` event yet.
+    if api.live().screen.is_none()
+        && let Ok(on) = api.display(|s| s.is_on()).await
+    {
+        api.update(|live| live.screen = Some(on));
+    }
+    let every = api.0.heartbeat;
+    let events = Events {
+        live: api.0.live.subscribe(),
+        sent: None,
+        beat: interval_at(Instant::now() + every, every),
+        _slot: slot,
+    };
+    let body = Body::from_stream(futures_util::stream::unfold(events, Events::next));
+    Ok(([(header::CONTENT_TYPE, "text/event-stream")], body).into_response())
 }
 
 #[cfg(test)]
@@ -385,7 +527,7 @@ mod tests {
     use crate::display::{Capabilities, MockScreen};
     use crate::key::KeySource;
     use std::os::unix::fs::PermissionsExt as _;
-    use std::sync::mpsc;
+    use std::sync::{Mutex, PoisonError, mpsc};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
@@ -394,11 +536,13 @@ mod tests {
     const AUTO: &str = r#"200 {"active":false,"mode":"auto"}"#;
     const ON: &str = r#"200 {"active":true,"mode":"on"}"#;
     #[rustfmt::skip]
-    const ALL: [ApiError; 9] = [
+    const ALL: [ApiError; 10] = [
         ApiError::OriginRequired, ApiError::HeaderRequired, ApiError::BadRequest,
         ApiError::TooLarge, ApiError::NotFound, ApiError::NotAvailable,
-        ApiError::ScreenOffRefused, ApiError::Busy, ApiError::Backend,
+        ApiError::ScreenOffRefused, ApiError::Busy, ApiError::TooManyStreams, ApiError::Backend,
     ];
+    const NIGHT_AUTO: &str = r#"event: night|data: {"active":false,"mode":"auto"}"#;
+    const UNPAIRED: &str = r#"event: paired|data: {"paired":false}"#;
     const SCREEN_OFF: &str = r#"{"state":"off"}"#;
     const SCREEN_ON: &str = r#"{"state":"on"}"#;
     const REFUSED: &str = "403 screen_off_refused";
@@ -410,10 +554,19 @@ mod tests {
 
     /// The whole listener (gate included) on a free port.
     async fn start(config: &Config, screen: Option<Arc<dyn Screen>>) -> (SocketAddr, LocalApi) {
+        start_beating(config, screen, HEARTBEAT).await
+    }
+
+    /// [`start`] with the event streams' heartbeat every `beat`.
+    async fn start_beating(
+        config: &Config,
+        screen: Option<Arc<dyn Screen>>,
+        beat: Duration,
+    ) -> (SocketAddr, LocalApi) {
         let any = "127.0.0.1:0".parse().unwrap_or_else(|e| panic!("{e}"));
         let listener = crate::bind(any).await.unwrap_or_else(|e| panic!("{e}"));
         let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
-        let api = LocalApi::new(addr, config, false, screen);
+        let api = LocalApi::beating(addr, config, false, screen, beat);
         let key = KeySource::File("/nonexistent".into());
         let limits = crate::proxy::Limits::default();
         let proxy = crate::proxy::Proxy::new(&config.upstream, key, limits);
@@ -795,6 +948,211 @@ mod tests {
         assert_eq!(call(addr, "screen", "").await, r#"200 {"state":"on"}"#);
     }
 
+    /// An open `GET events`, read piece by piece.
+    struct Stream {
+        socket: tokio::net::TcpStream,
+        seen: String,
+    }
+
+    impl Stream {
+        /// Sends the request and reads the answer's head, which it returns.
+        async fn open(addr: SocketAddr) -> (Self, String) {
+            let socket = tokio::net::TcpStream::connect(addr).await;
+            let mut socket = socket.unwrap_or_else(|e| panic!("{e}"));
+            let request = format!("GET {V1}/events HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+            let sent = socket.write_all(request.as_bytes()).await;
+            sent.unwrap_or_else(|e| panic!("{e}"));
+            let seen = String::new();
+            let mut stream = Self { socket, seen };
+            let head = stream.until("\r\n\r\n").await;
+            (stream, head)
+        }
+
+        /// Reads until `end` has arrived; what came up to and with it.
+        async fn until(&mut self, end: &str) -> String {
+            let mut buf = [0_u8; 1024];
+            loop {
+                if let Some(at) = self.seen.find(end) {
+                    let rest = self.seen.split_off(at + end.len());
+                    return std::mem::replace(&mut self.seen, rest);
+                }
+                let read = self.socket.read(&mut buf);
+                let read = tokio::time::timeout(Duration::from_secs(10), read).await;
+                let n = read.map_or(0, |r| r.unwrap_or(0));
+                assert!(n > 0, "the stream ended or stalled after: {}", self.seen);
+                self.seen += &String::from_utf8_lossy(&buf[..n]);
+            }
+        }
+
+        /// The events up to and with the next `last` one, as
+        /// `event: name|data: json`, without the chunk framing.
+        async fn events(&mut self, last: &str) -> Vec<String> {
+            let text =
+                self.until(&format!("event: {last}\ndata: ")).await + &self.until("\n\n").await;
+            let lines = text.lines().filter(|l| l.contains(": "));
+            let lines: Vec<&str> = lines.collect();
+            lines.chunks(2).map(|pair| pair.join("|")).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn events_open_with_the_state_and_then_send_each_change() {
+        let (addr, api) = start(&config(""), Some(Arc::new(MockScreen::new(true)))).await;
+        let mock = api.0.screen.clone().unwrap_or_else(|| panic!("no screen"));
+        let (mut stream, head) = Stream::open(addr).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(
+            head.contains("content-type: text/event-stream\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("cache-control: no-store\r\n"), "{head}");
+        let screen_on = r#"event: screen|data: {"state":"on"}"#;
+        assert_eq!(
+            stream.events("paired").await,
+            [screen_on, NIGHT_AUTO, UNPAIRED]
+        );
+
+        assert_eq!(call(addr, "night", r#"{"mode":"on"}"#).await, ON);
+        let night_on = r#"event: night|data: {"active":true,"mode":"on"}"#;
+        assert_eq!(stream.events("night").await, [night_on]);
+        // The same value again is no event: the next one is the pairing.
+        assert_eq!(call(addr, "night", r#"{"mode":"on"}"#).await, ON);
+        api.set_paired(true);
+        let paired = r#"event: paired|data: {"paired":true}"#;
+        assert_eq!(stream.events("paired").await, [paired]);
+        // A screen turned off outside the helper shows once it is read.
+        assert!(mock.set_on(false).is_ok());
+        assert_eq!(call(addr, "screen", "").await, r#"200 {"state":"off"}"#);
+        let screen_off = r#"event: screen|data: {"state":"off"}"#;
+        assert_eq!(stream.events("screen").await, [screen_off]);
+        assert_eq!(
+            call(addr, "screen", SCREEN_ON).await,
+            r#"200 {"state":"on"}"#
+        );
+        assert_eq!(stream.events("screen").await, [screen_on]);
+
+        // A second stream opens with the state as it is now.
+        let (mut second, _) = Stream::open(addr).await;
+        assert_eq!(second.events("paired").await, [screen_on, night_on, paired]);
+        // Reading only: there is nothing to change here.
+        let put = raw(addr, "PUT", &format!("{V1}/events"), &own(addr), "{}").await;
+        assert!(put.starts_with("HTTP/1.1 405"), "{put}");
+        // A box with no display backend has no `screen` event.
+        let (none, _) = start(&config(""), None).await;
+        let (mut none, _) = Stream::open(none).await;
+        assert_eq!(none.events("paired").await, [NIGHT_AUTO, UNPAIRED]);
+    }
+
+    #[tokio::test]
+    async fn a_quiet_stream_sends_heartbeats() {
+        let beat = Duration::from_millis(40);
+        let (addr, api) = start_beating(&config(""), None, beat).await;
+        let (mut stream, _) = Stream::open(addr).await;
+        let beat = "event: heartbeat|data: {}";
+        assert_eq!(
+            stream.events("heartbeat").await,
+            [NIGHT_AUTO, UNPAIRED, beat]
+        );
+        assert_eq!(stream.events("heartbeat").await, [beat]);
+        api.set_paired(true);
+        let got = stream.events("paired").await;
+        assert_eq!(
+            got.last().map(String::as_str),
+            Some(r#"event: paired|data: {"paired":true}"#)
+        );
+    }
+
+    /// FS-SR-11: the open streams are bounded, and a slot comes back when
+    /// its connection closes.
+    #[tokio::test]
+    async fn the_event_streams_are_bounded() {
+        let beat = Duration::from_millis(40);
+        let (addr, _) = start_beating(&config(""), None, beat).await;
+        let mut open = Vec::new();
+        for _ in 0..MAX_STREAMS {
+            let (stream, head) = Stream::open(addr).await;
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            open.push(stream);
+        }
+        for _ in 0..2 {
+            assert_eq!(call(addr, "events", "").await, "503 too_many_streams");
+        }
+        // Only the streams are full: the rest of the API still answers.
+        assert_eq!(call(addr, "night", "").await, AUTO);
+        open.pop();
+        let again = async {
+            loop {
+                let (stream, head) = Stream::open(addr).await;
+                if head.starts_with("HTTP/1.1 200") {
+                    return stream;
+                }
+                tokio::time::sleep(beat).await;
+            }
+        };
+        let again = tokio::time::timeout(Duration::from_secs(10), again).await;
+        assert!(again.is_ok(), "the closed stream's slot never came back");
+        assert_eq!(call(addr, "events", "").await, "503 too_many_streams");
+    }
+
+    /// A stream holds the latest state, not a list of changes: what happened
+    /// while it wasn't read comes out as one event per part that differs.
+    #[test]
+    fn a_stream_sends_what_differs_and_queues_nothing() {
+        let was = Live {
+            screen: None,
+            night: NightMode::Auto,
+            paired: false,
+        };
+        assert_eq!(frames(Some(was), was), "");
+        let now = Live {
+            screen: Some(false),
+            night: NightMode::Off,
+            paired: false,
+        };
+        let want = "event: screen\ndata: {\"state\":\"off\"}\n\n\
+                    event: night\ndata: {\"active\":false,\"mode\":\"off\"}\n\n";
+        assert_eq!(frames(Some(was), now), want);
+        assert_eq!(
+            frames(
+                Some(now),
+                Live {
+                    screen: None,
+                    ..now
+                }
+            ),
+            ""
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build();
+        let rt = rt.unwrap_or_else(|e| panic!("{e}"));
+        let _in_rt = rt.enter();
+        let (tx, live) = watch::channel(was);
+        let slot = Arc::new(Semaphore::new(1)).try_acquire_owned();
+        let slot = slot.unwrap_or_else(|e| panic!("{e}"));
+        let beat = interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
+        let events = Events {
+            live,
+            sent: Some(was),
+            beat,
+            _slot: slot,
+        };
+        // Many changes before the stream is read: one piece, the last state.
+        for night in [NightMode::On, NightMode::Auto, NightMode::Off] {
+            tx.send_modify(|live| live.night = night);
+        }
+        let (piece, events) = rt
+            .block_on(events.next())
+            .unwrap_or_else(|| panic!("ended"));
+        assert_eq!(
+            piece.ok().as_deref(),
+            Some("event: night\ndata: {\"active\":false,\"mode\":\"off\"}\n\n")
+        );
+        // The stream ends when the helper's state is gone.
+        drop(tx);
+        assert!(rt.block_on(events.next()).is_none());
+    }
+
     #[test]
     fn the_contract_doc_lists_every_error_and_limit() {
         let doc = include_str!("../../../docs/local-api.md");
@@ -808,6 +1166,8 @@ mod tests {
             "`X-FerroScreen: 1`".to_owned(),
             format!("{MAX_BODY} bytes"),
             floor,
+            format!("at most {MAX_STREAMS} at once"),
+            format!("every {} s", HEARTBEAT.as_secs()),
         ];
         for needle in needles {
             assert!(doc.contains(&needle), "docs/local-api.md lacks: {needle}");

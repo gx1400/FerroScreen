@@ -24,8 +24,7 @@ those paths. The code is `crates/ferroscreend/src/local_api.rs`.
 | [`screen`](#screen) | `GET`, `PUT` | Whether the screen is on, and turning it on. Turning it off is refused for now |
 | [`backlight`](#backlight) | `GET`, `PUT` | Brightness |
 | [`night`](#night) | `GET`, `PUT` | Night mode |
-
-The `events` stream is not built yet; it is the second part of #11.
+| [`events`](#events) | `GET` | A stream of the above as it changes |
 
 ## Who may call it
 
@@ -132,6 +131,51 @@ in the same form.
   lower brightness at night. Until then `auto` is never active.
 - The mode is kept in memory: after a restart of `ferroscreend` it is `auto` again.
 
+## `events`
+
+`GET /_ferroscreen/v1/events` answers `200` with `Content-Type: text/event-stream` and stays open: the helper's local
+state as [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html), so the page doesn't
+have to poll. In the page it is `new EventSource("/_ferroscreen/v1/events")`.
+
+```text
+event: screen
+data: {"state":"on"}
+
+event: night
+data: {"mode":"auto","active":false}
+
+event: paired
+data: {"paired":false}
+
+event: heartbeat
+data: {}
+```
+
+| Event | Data | Sent when |
+|---|---|---|
+| `screen` | What `GET screen` answers | The screen's state, as the helper last read or set it, changed |
+| `night` | What `GET night` answers | The mode or `active` changed |
+| `paired` | `{"paired": true}` or `false`, as in `info` | A screen key was stored or removed |
+| `heartbeat` | `{}` | Nothing else was sent for a while: every 15 s on a quiet stream |
+
+- **A stream opens with the current state:** one `night` and one `paired` event, and `screen` first when the helper
+  knows it. After that, one event per change, with the whole new value. Setting a value to what it already is sends
+  nothing.
+- **The stream carries the latest state, not a history.** There is no `id:` and no replay with `Last-Event-ID`. A
+  page that reads slowly gets the newest value of each event and may miss the ones in between; after a reconnect
+  the opening events bring it up to date.
+- `screen` reports what the helper did or read. A screen turned off some other way (`ferroscreend --screen off` on
+  the box) shows on the stream once something reads it with `GET screen`. A box with no display backend sends no
+  `screen` event.
+- No heartbeat for more than two intervals means the helper is gone: close the stream and open it again.
+- More event names will come under `/v1` (the wake after a touch with
+  [#19](https://github.com/gx1400/FerroScreen/issues/19), update progress with
+  [#39](https://github.com/gx1400/FerroScreen/issues/39)), and `screen` may gain states. Ignore what you don't know.
+- **Open streams are bounded** (FS-SR-11): at most 4 at once on a screen. One more answers `503 too_many_streams`, as
+  JSON like any other error. A page needs one; its slot is free again when the browser closes the connection.
+- It is read-only (`GET`), and nothing on it holds the key, the upstream address, the PIN or anything about the
+  network or the host (FS-SR-13).
+
 ## Errors and limits
 
 An error has the same fields as a refusal by the gate, with fixed text and nothing from the request:
@@ -152,6 +196,7 @@ An error has the same fields as a refusal by the gate, with fixed text and nothi
 | `404` | `not_available` | This screen has no such control. |
 | `403` | `screen_off_refused` | The page can't turn the screen off yet. |
 | `503` | `busy` | The screen is still handling the last request. |
+| `503` | `too_many_streams` | Too many event streams are open. |
 | `500` | `backend_failed` | The screen didn't take the change. See the FerroScreen log. |
 
 The gate's own refusals (`wrong_host`, `other_origin` and the rest) are in [proxy.md](proxy.md). A method a path
@@ -161,3 +206,5 @@ doesn't have answers `405` with no body.
 - **One display call at a time** (FS-SR-11). Reading or changing the screen or the backlight can take a moment. While
   one such call runs, another answers `503 busy` at once and nothing waits in a queue. A slider should send its
   value when the finger lifts, or wait for each answer before sending the next.
+- **Event streams:** at most 4 at once, and each holds one copy of the state, never a queue of changes
+  ([`events`](#events)).
