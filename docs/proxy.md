@@ -4,8 +4,8 @@ The kiosk browser loads everything from `ferroscreend` on `listen` (default `127
 forwards to FerroSpot with the screen key added ([#10](https://github.com/gx1400/FerroScreen/issues/10)). Before a
 request is forwarded or the key is read, it passes the gate (FS-FR-11; FS-SR-7, 8 and 10 of
 [`security.md`](security.md)). The code is `crates/ferroscreend/src/gate.rs`; forwarding is `proxy.rs`,
-[described below](#forwarding). Paths below `/_ferroscreen/` are never forwarded; the helper answers them itself
-([local-api.md](local-api.md)).
+[described below](#forwarding), and the bounds on connections are `conn.rs`. Paths below `/_ferroscreen/` are
+never forwarded; the helper answers them itself ([local-api.md](local-api.md)).
 
 ## The checks, in order
 
@@ -109,8 +109,32 @@ Nothing FerroSpot would accept (FS-SR-2, FS-SR-9).
   them. The helper adds none: FerroSpot sees the helper as the client.
 - The helper can't stop FerroSpot from repeating the key in a body. It sends the key only to the configured upstream.
 
-Sizes, counts and times aren't bounded yet: that is the next part of
-[#10](https://github.com/gx1400/FerroScreen/issues/10) (FS-SR-11).
+### Bounds
+
+Hitting a bound gives an error at once; nothing queues in the helper (FS-SR-11). The values are fixed in code
+(`proxy::Limits`).
+
+| Bound | Value | When hit |
+|---|---|---|
+| Connections to the listener open at once | 64 | the next one waits in the kernel's backlog until one closes |
+| A connection with nothing read or written | 90 s | the connection is closed |
+| Request line and headers | hyper's default: a read buffer of about 408 KiB, at most 100 headers | `431` |
+| Request body | 1 MiB | `413` |
+| Requests being forwarded at once | 32 | `503` |
+| Event streams open at once | 4 | `503` |
+| Connecting to the upstream | 5 s | `504` |
+| Until the answer's status and headers | 30 s | `504` |
+| The answer's status line and headers | about 64 KiB: the size of the read buffer, so a head somewhat over it can still pass | `502` |
+| Between two pieces of a body | 30 s | the answer is cut off |
+| A whole body, except the event stream | 5 min | the answer is cut off |
+| Between two pieces of the event stream | 60 s | the stream is cut off, and the page connects again |
+
+FerroSpot sends a heartbeat on the stream every 5 s. When the helper stops, open requests get one second to finish.
+
+- The time limits on a body measure the upstream side. A browser that stops reading holds its slots until its
+  connection has gone 90 s without anything written to it.
+- The event-stream slot is taken when the answer's headers say `text/event-stream`, so a fifth stream reaches FerroSpot
+  before it is refused.
 
 ### Errors
 
@@ -121,10 +145,13 @@ The same JSON body as a refusal, with fixed text. Page loads get these too until
 |---|---|---|
 | `400` | `path_not_canonical` | From the gate: also an ordinary `CONNECT host:port`, which has no path |
 | `404` | `not_found` | A `/_ferroscreen` path the helper doesn't have |
+| `413` | `body_too_large` | The request body is over the bound |
 | `501` | `not_forwarded` | `TRACE`, a request with `Upgrade`, or a `CONNECT` the gate let through |
 | `502` | `upstream_https` | The upstream is `https` |
 | `502` | `upstream_unreachable` | The connection was refused or the name didn't resolve |
-| `502` | `upstream_bad_answer` | The answer wasn't HTTP, or it tried to switch protocols |
+| `502` | `upstream_bad_answer` | The answer wasn't HTTP, its headers were over the bound, or it tried to switch protocols |
+| `503` | `too_busy` | Too many requests or event streams are open |
+| `504` | `upstream_timeout` | Connecting or the answer's headers took too long |
 
 A failed request is logged with its method, path and `error`, never the query, a header or a body (FS-SR-12): at
 `warn` for a `5xx`, at `debug` otherwise.

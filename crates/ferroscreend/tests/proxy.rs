@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The proxy against a stub upstream (#10): the key goes up and nowhere
 //! else, browser credentials are stripped both ways, a redirect isn't
-//! followed and the event stream isn't buffered (FS-SR-2, 3, 9).
+//! followed, the event stream isn't buffered, and every bound answers with
+//! an error (FS-SR-2, 3, 9, 11).
 
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
@@ -10,7 +11,7 @@ use std::time::Duration;
 
 use ferroscreend::key::KeySource;
 use ferroscreend::local_api::LocalApi;
-use ferroscreend::proxy::Proxy;
+use ferroscreend::proxy::{Limits, Proxy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -33,7 +34,8 @@ fn seen(s: &Seen) -> Vec<String> {
 }
 
 /// Reads one request (the body by its `Content-Length`), records it, and
-/// answers by path. Then it waits for the proxy to hang up.
+/// answers by path: `/hang` never, `/stall` with half a body. Then it waits
+/// for the proxy to hang up.
 async fn upstream_connection(mut s: TcpStream, seen: Seen) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -55,7 +57,21 @@ async fn upstream_connection(mut s: TcpStream, seen: Seen) {
     };
     let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
     seen.lock().unwrap_or_else(|e| panic!("{e}")).push(request);
+    if let Some(kind) = path.strip_prefix("/drip/") {
+        // One byte every 50 ms, without end: only a whole-body limit cuts it.
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/{kind}\r\n\r\n");
+        let mut sent = s.write_all(head.as_bytes()).await;
+        while sent.is_ok() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sent = s.write_all(b"x").await;
+        }
+        return;
+    }
+    let big = format!("HTTP/1.1 200 OK\r\nX-Big: {}\r\n\r\n", "a".repeat(400_000));
     let answer = match path.as_str() {
+        "/hang" => "",
+        "/stall" => "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf",
+        "/bighead" => big.as_str(),
         "/events" => EVENTS,
         "/redirect" => REDIRECT,
         "/switch" => SWITCH,
@@ -80,7 +96,7 @@ async fn upstream() -> (SocketAddr, Seen) {
 }
 
 /// The proxy in front of `upstream`, with or without a key file.
-async fn proxy(upstream: &str, paired: bool) -> (SocketAddr, tempfile::TempDir) {
+async fn proxy(upstream: &str, paired: bool, limits: Limits) -> (SocketAddr, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let file = dir.path().join("key");
     if paired {
@@ -93,7 +109,7 @@ async fn proxy(upstream: &str, paired: bool) -> (SocketAddr, tempfile::TempDir) 
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
-    let proxy = Proxy::new(upstream, KeySource::File(file));
+    let proxy = Proxy::new(upstream, KeySource::File(file), limits);
     let config = format!("upstream = \"{upstream}\"\n");
     let config = ferroscreend::config::parse(&config).unwrap_or_else(|e| panic!("{e:?}"));
     let local = LocalApi::new(addr, &config, paired, None);
@@ -108,8 +124,12 @@ async fn proxy(upstream: &str, paired: bool) -> (SocketAddr, tempfile::TempDir) 
 
 /// A paired proxy in front of a fresh stub upstream.
 async fn rig() -> (SocketAddr, SocketAddr, Seen, tempfile::TempDir) {
+    bounded(Limits::default()).await
+}
+
+async fn bounded(limits: Limits) -> (SocketAddr, SocketAddr, Seen, tempfile::TempDir) {
     let (up, seen) = upstream().await;
-    let (addr, dir) = proxy(&format!("http://{up}"), true).await;
+    let (addr, dir) = proxy(&format!("http://{up}"), true, limits).await;
     (addr, up, seen, dir)
 }
 
@@ -198,7 +218,7 @@ async fn the_key_goes_up_and_browser_credentials_are_stripped() {
 #[tokio::test]
 async fn an_unpaired_screen_goes_anonymously_and_a_body_arrives() {
     let (up, seen_by) = upstream().await;
-    let (addr, _dir) = proxy(&format!("http://{up}/spot/"), false).await;
+    let (addr, _dir) = proxy(&format!("http://{up}/spot/"), false, Limits::default()).await;
     let extra = "Content-Type: application/json\r\nContent-Length: 9\r\n\r\n{\"tg\":91}";
     let (_s, answer) = open(addr, "POST /api/v1/links/dmr", extra, "").await;
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
@@ -295,7 +315,7 @@ async fn only_plain_requests_to_the_upstream_are_forwarded() {
 #[tokio::test]
 async fn an_upstream_that_cant_be_used_is_a_plain_error() {
     let (up, seen_by) = upstream().await;
-    let (addr, _dir) = proxy(&format!("https://{up}"), true).await;
+    let (addr, _dir) = proxy(&format!("https://{up}"), true, Limits::default()).await;
     assert_error(&get(addr, "GET /screen", "").await, 502, "upstream_https");
     assert_eq!(
         seen(&seen_by).len(),
@@ -305,10 +325,183 @@ async fn an_upstream_that_cant_be_used_is_a_plain_error() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .unwrap_or_else(|e| panic!("{e}"));
-    let (addr, _dir) = proxy(&format!("http://{closed}"), true).await;
+    let (addr, _dir) = proxy(&format!("http://{closed}"), true, Limits::default()).await;
     assert_error(
         &get(addr, "GET /screen", "").await,
         502,
         "upstream_unreachable",
     );
+}
+
+#[tokio::test]
+async fn event_streams_are_counted_and_the_slot_comes_back() {
+    let limits = Limits {
+        streams: 1,
+        ..Limits::default()
+    };
+    let (addr, _up, _seen, _dir) = bounded(limits).await;
+    let (first, answer) = open(addr, "GET /events", "\r\n", "data: one\n\n").await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert_error(&get(addr, "GET /events", "").await, 503, "too_busy");
+    // Other requests still pass, and the slot comes back when the page goes.
+    assert!(
+        get(addr, "GET /api/v1/status", "")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    drop(first);
+    let mut freed = false;
+    for _ in 0..100 {
+        let (_s, again) = open(addr, "GET /events", "\r\n", "\r\n\r\n").await;
+        freed = again.starts_with("HTTP/1.1 200");
+        if freed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(freed, "the stream slot never came back");
+}
+
+#[tokio::test]
+async fn time_limits_end_a_call() {
+    let limits = Limits {
+        headers: Duration::from_millis(300),
+        idle: Duration::from_millis(300),
+        stream_idle: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let one = Limits {
+        in_flight: 1,
+        ..limits
+    };
+    let (addr, _up, _seen, _dir) = bounded(one).await;
+    let slow = tokio::spawn(async move { get(addr, "GET /hang", "").await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_error(&get(addr, "GET /api/v1/status", "").await, 503, "too_busy");
+    let slow = slow.await.unwrap_or_else(|e| panic!("{e}"));
+    assert_error(&slow, 504, "upstream_timeout");
+    // A body that stops half way, and a stream with no heartbeat: both cut.
+    let (addr, _up, _seen, _dir) = bounded(limits).await;
+    let stalled = get(addr, "GET /stall", "").await;
+    assert!(
+        stalled.starts_with("HTTP/1.1 200") && stalled.ends_with("half"),
+        "{stalled}"
+    );
+    let quiet = get(addr, "GET /events", "").await;
+    assert!(
+        quiet.contains("data: one") && !quiet.ends_with("0\r\n\r\n"),
+        "{quiet}"
+    );
+}
+
+#[tokio::test]
+async fn a_whole_body_is_cut_but_not_the_event_stream() {
+    let limits = Limits {
+        total: Duration::from_millis(300),
+        idle: Duration::from_secs(10),
+        stream_idle: Duration::from_secs(10),
+        ..Limits::default()
+    };
+    let (addr, _up, _seen, _dir) = bounded(limits).await;
+    let started = std::time::Instant::now();
+    let cut = get(addr, "GET /drip/plain", "").await;
+    assert!(started.elapsed() < Duration::from_secs(2), "{cut}");
+    assert!(
+        cut.starts_with("HTTP/1.1 200") && cut.contains('x') && !cut.ends_with("0\r\n\r\n"),
+        "{cut}"
+    );
+    // The same drip as an event stream is still open after the limit.
+    let (mut stream, _) = open(addr, "GET /drip/event-stream", "\r\n", "\r\n\r\n").await;
+    let mut chunk = [0u8; 256];
+    let reading = async { while stream.read(&mut chunk).await.is_ok_and(|n| n > 0) {} };
+    let open_still = tokio::time::timeout(Duration::from_millis(1200), reading).await;
+    assert!(open_still.is_err(), "the event stream was cut");
+}
+
+/// A connection that sends nothing. It holds a slot until it closes.
+async fn idle(addr: SocketAddr) -> TcpStream {
+    let s = TcpStream::connect(addr).await;
+    let s = s.unwrap_or_else(|e| panic!("{e}"));
+    // Time for the proxy to accept it, so it holds the slot first.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    s
+}
+
+#[tokio::test]
+async fn connections_are_counted_and_an_idle_one_is_closed() {
+    let limits = Limits {
+        connections: 1,
+        ..Limits::default()
+    };
+    let (addr, _up, _seen, _dir) = bounded(limits).await;
+    let first = idle(addr).await;
+    let second = tokio::spawn(async move { get(addr, "GET /api/v1/status", "").await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!second.is_finished(), "a second connection got an answer");
+    drop(first);
+    let answer = second.await.unwrap_or_else(|e| panic!("{e}"));
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    // With nothing read or written for the quiet limit, the slot comes back.
+    let quiet = Limits {
+        quiet: Duration::from_millis(300),
+        ..limits
+    };
+    let (addr, _up, _seen, _dir) = bounded(quiet).await;
+    let mut first = idle(addr).await;
+    let answer = get(addr, "GET /api/v1/status", "").await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let mut chunk = [0u8; 16];
+    let closed = first.read(&mut chunk).await;
+    assert!(closed.is_err() || closed.is_ok_and(|n| n == 0));
+}
+
+#[tokio::test]
+async fn sizes_are_bounded() {
+    let limits = Limits {
+        body: 16,
+        ..Limits::default()
+    };
+    let (addr, _up, seen_by, _dir) = bounded(limits).await;
+    let exact = "Content-Length: 16\r\n\r\n1234567890123456";
+    let (_s, answer) = open(addr, "POST /api/v1/links/dmr", exact, "").await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let long = "Content-Length: 17\r\n\r\n12345678901234567";
+    let (_s, answer) = open(addr, "POST /api/v1/links/dmr", long, "").await;
+    assert_error(&answer, 413, "body_too_large");
+    assert_eq!(seen(&seen_by).len(), 1, "the long one never goes upstream");
+    // No declared length: cut while it streams.
+    let chunk = "x".repeat(20);
+    let chunked = format!("Transfer-Encoding: chunked\r\n\r\n14\r\n{chunk}\r\n0\r\n\r\n");
+    let (_s, answer) = open(addr, "POST /hang", &chunked, "").await;
+    assert_error(&answer, 413, "body_too_large");
+    assert_error(
+        &get(addr, "GET /bighead", "").await,
+        502,
+        "upstream_bad_answer",
+    );
+}
+
+#[tokio::test]
+async fn an_open_stream_doesnt_hold_up_a_stop() {
+    let (up, _seen) = upstream().await;
+    let own = "127.0.0.1:0".parse().unwrap_or_else(|e| panic!("{e}"));
+    let listener = ferroscreend::bind(own)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let key = KeySource::File("/nonexistent/key".into());
+    let upstream = format!("http://{up}");
+    let proxy = Proxy::new(&upstream, key, Limits::default());
+    let config = format!("upstream = \"{upstream}\"\n");
+    let config = ferroscreend::config::parse(&config).unwrap_or_else(|e| panic!("{e:?}"));
+    let local = LocalApi::new(addr, &config, false, None);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(ferroscreend::serve(listener, local, proxy, async {
+        let _ = stopped.await;
+    }));
+    let (_stream, answer) = open(addr, "GET /events", "\r\n", "data: one\n\n").await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let _ = stop.send(());
+    let ended = tokio::time::timeout(Duration::from_secs(10), server).await;
+    assert!(ended.is_ok_and(|joined| joined.is_ok_and(|served| served.is_ok())));
 }

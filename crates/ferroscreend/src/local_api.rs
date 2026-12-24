@@ -414,8 +414,9 @@ mod tests {
         let listener = crate::bind(any).await.unwrap_or_else(|e| panic!("{e}"));
         let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
         let api = LocalApi::new(addr, config, false, screen);
-        let proxy =
-            crate::proxy::Proxy::new(&config.upstream, KeySource::File("/nonexistent".into()));
+        let key = KeySource::File("/nonexistent".into());
+        let limits = crate::proxy::Limits::default();
+        let proxy = crate::proxy::Proxy::new(&config.upstream, key, limits);
         tokio::spawn(crate::serve(
             listener,
             api.clone(),
