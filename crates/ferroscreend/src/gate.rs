@@ -2,15 +2,20 @@
 //! The request gate in front of everything the proxy listener serves (#10).
 //! It runs before a key is read or a request forwarded, and refuses:
 //!
-//! 1. a path that isn't in canonical form, so the path that is matched is the
+//! 1. a peer that isn't loopback (FS-SR-7);
+//! 2. a `Host` that isn't the listener's own address and port, and a request
+//!    from another origin, which stops other browsers' pages and DNS
+//!    rebinding (FS-SR-8);
+//! 3. a path that isn't in canonical form, so the path that is matched is the
 //!    path that is sent (FS-SR-10);
-//! 2. the deny list: what a screen never does, whatever its key allows
+//! 4. the deny list: what a screen never does, whatever its key allows
 //!    (FS-FR-11, FS-SR-10). `docs/proxy.md` carries the same list.
 
 use std::fmt::Write as _;
+use std::net::SocketAddr;
 
-use axum::extract::Request;
-use axum::http::{Method, StatusCode, Uri, header};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
@@ -197,6 +202,9 @@ pub fn is_canonical(path: &str) -> bool {
 /// Why the gate refused a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
+    Peer,
+    Host,
+    Origin,
     Path,
     Denied,
 }
@@ -206,7 +214,7 @@ impl Refusal {
     pub fn status(self) -> StatusCode {
         match self {
             Self::Path => StatusCode::BAD_REQUEST,
-            Self::Denied => StatusCode::FORBIDDEN,
+            _ => StatusCode::FORBIDDEN,
         }
     }
 
@@ -214,6 +222,9 @@ impl Refusal {
     #[must_use]
     pub fn code(self) -> &'static str {
         match self {
+            Self::Peer => "peer_not_local",
+            Self::Host => "wrong_host",
+            Self::Origin => "other_origin",
             Self::Path => "path_not_canonical",
             Self::Denied => "not_on_a_screen",
         }
@@ -221,6 +232,9 @@ impl Refusal {
 
     fn message(self) -> &'static str {
         match self {
+            Self::Peer => "FerroScreen only answers this screen's own browser.",
+            Self::Host => "FerroScreen only answers on its own address.",
+            Self::Origin => "FerroScreen only answers its own page.",
             Self::Path => "FerroScreen refuses a path that isn't in plain form.",
             Self::Denied => "A screen can't do this. Sign in to FerroSpot in a browser.",
         }
@@ -244,9 +258,49 @@ impl IntoResponse for Refusal {
     }
 }
 
-/// Every check, in order.
-pub fn check(method: &Method, uri: &Uri) -> Result<(), Refusal> {
-    if !is_canonical(uri.path()) {
+/// `Host` must be the listener's own literal address and port, once, and a
+/// request line that names a host must name the same one.
+fn host_is_own(own: &str, uri: &Uri, headers: &HeaderMap) -> bool {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let once =
+        hosts.next().is_some_and(|h| h.as_bytes() == own.as_bytes()) && hosts.next().is_none();
+    once && uri.authority().is_none_or(|a| a.as_str() == own)
+}
+
+/// No `Origin` but the listener's own, and no `Sec-Fetch-Site` but
+/// `same-origin` or `none`. The one exception is a top-level page load by
+/// `GET`, so the helper's two origins can link to each other; no `GET`
+/// changes anything.
+fn origin_is_own(own: &str, method: &Method, headers: &HeaderMap) -> bool {
+    let is = |name: &str, value: &str| headers.get(name).is_some_and(|v| *v == value);
+    if method == Method::GET && is("sec-fetch-mode", "navigate") && is("sec-fetch-dest", "document")
+    {
+        return true;
+    }
+    let own_origin = format!("http://{own}");
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let mut sites = headers.get_all("sec-fetch-site").iter();
+    origins.all(|o| o.as_bytes() == own_origin.as_bytes())
+        && sites.all(|s| *s == "same-origin" || *s == "none")
+}
+
+/// Every check, in order. `own` is the listener's bound address and `peer`
+/// the other end of the connection.
+pub fn check(
+    own: SocketAddr,
+    peer: SocketAddr,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Result<(), Refusal> {
+    let own = own.to_string();
+    if !peer.ip().is_loopback() {
+        Err(Refusal::Peer)
+    } else if !host_is_own(&own, uri, headers) {
+        Err(Refusal::Host)
+    } else if !origin_is_own(&own, method, headers) {
+        Err(Refusal::Origin)
+    } else if !is_canonical(uri.path()) {
         Err(Refusal::Path)
     } else if denied(method, uri.path()).is_some() {
         Err(Refusal::Denied)
@@ -256,8 +310,14 @@ pub fn check(method: &Method, uri: &Uri) -> Result<(), Refusal> {
 }
 
 /// The middleware around every route on the proxy listener.
-pub async fn layer(request: Request, next: Next) -> Response {
-    match check(request.method(), request.uri()) {
+pub async fn layer(
+    State(own): State<SocketAddr>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (method, uri, headers) = (request.method(), request.uri(), request.headers());
+    match check(own, peer, method, uri, headers) {
         Ok(()) => next.run(request).await,
         Err(refusal) => {
             // The reason only: no path, query or header reaches the log.
@@ -273,14 +333,140 @@ mod tests {
     use super::*;
     use axum::http::HeaderValue;
 
+    type Headers<'a> = &'a [(&'static str, &'static str)];
+    const OWN: &str = "127.0.0.1:7391";
+    const HOST: Option<Refusal> = Some(Refusal::Host);
+    const ORIGIN: Option<Refusal> = Some(Refusal::Origin);
     const PATH: Option<Refusal> = Some(Refusal::Path);
     const DENY: Option<Refusal> = Some(Refusal::Denied);
 
-    #[track_caller]
-    fn expect(want: Option<Refusal>, method: &str, target: &str) {
+    fn run(own: &str, peer: &str, method: &str, target: &str, h: Headers) -> Option<Refusal> {
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap_or_else(|e| panic!("{e}"));
+        let mut map = HeaderMap::new();
+        for (n, v) in h {
+            map.append(*n, HeaderValue::from_static(v));
+        }
         let uri: Uri = target.parse().unwrap_or_else(|e| panic!("{target}: {e}"));
         let m = Method::from_bytes(method.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(check(&m, &uri).err(), want, "{method} {target}");
+        check(addr(own), addr(peer), &m, &uri, &map).err()
+    }
+
+    /// A request from a loopback peer, with the right `Host` unless `headers`
+    /// has one.
+    #[track_caller]
+    fn with(headers: Headers, want: Option<Refusal>, method: &str, target: &str) {
+        let mut all = headers.to_vec();
+        if !headers.iter().any(|(n, _)| *n == "host") {
+            all.push(("host", OWN));
+        }
+        let got = run(OWN, "127.0.0.1:5", method, target, &all);
+        assert_eq!(got, want, "{method} {target} {headers:?}");
+    }
+
+    #[track_caller]
+    fn expect(want: Option<Refusal>, method: &str, target: &str) {
+        with(&[], want, method, target);
+    }
+
+    #[test]
+    fn peer_must_be_loopback() {
+        let host = [("host", OWN)];
+        for peer in ["127.0.0.1:1", "127.9.9.9:1", "[::1]:1"] {
+            assert_eq!(run(OWN, peer, "GET", "/screen", &host), None, "{peer}");
+        }
+        for peer in ["192.168.1.20:1", "[::ffff:127.0.0.1]:1", "[fe80::1]:1"] {
+            let got = run(OWN, peer, "GET", "/screen", &host);
+            assert_eq!(got, Some(Refusal::Peer), "{peer}");
+        }
+    }
+
+    #[test]
+    fn host_must_be_the_listeners_own() {
+        expect(None, "GET", "/screen");
+        let wrong = "localhost:7391 127.0.0.1 127.0.0.1:80 127.0.0.2:7391 evil.example:7391";
+        for host in wrong.split(' ').chain(["[::1]:7391"]) {
+            with(&[("host", host)], HOST, "GET", "/screen");
+        }
+        // Two Host headers, whichever comes first; and none at all.
+        with(
+            &[("host", OWN), ("host", "evil.example")],
+            HOST,
+            "GET",
+            "/screen",
+        );
+        with(
+            &[("host", "evil.example"), ("host", OWN)],
+            HOST,
+            "GET",
+            "/screen",
+        );
+        assert_eq!(run(OWN, OWN, "GET", "/screen", &[]), HOST);
+        // An absolute request line must name the same host.
+        expect(None, "GET", "http://127.0.0.1:7391/screen");
+        expect(HOST, "GET", "http://evil.example/screen");
+        // An IPv6 listener answers to its own name.
+        let v6 = [("host", "[::1]:7391")];
+        assert_eq!(run("[::1]:7391", "[::1]:5", "GET", "/screen", &v6), None);
+    }
+
+    #[test]
+    fn other_origins_are_refused() {
+        let own = ("origin", "http://127.0.0.1:7391");
+        let same = ("sec-fetch-site", "same-origin");
+        with(&[own, same], None, "POST", "/api/v1/links/ysf");
+        with(&[same], None, "GET", "/api/v1/status");
+        with(&[("sec-fetch-site", "none")], None, "GET", "/screen");
+        for bad in [
+            ("origin", "http://evil.example"),
+            ("origin", "null"),
+            ("origin", "https://127.0.0.1:7391"),
+            ("origin", "http://127.0.0.1:7392"),
+            ("origin", "http://localhost:7391"),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-site", "same-site"),
+            ("sec-fetch-site", "something-new"),
+        ] {
+            with(&[bad], ORIGIN, "GET", "/api/v1/status");
+            with(&[bad], ORIGIN, "POST", "/api/v1/links/ysf");
+            // A foreign value doesn't hide behind the right ones.
+            with(&[own, same, bad], ORIGIN, "POST", "/api/v1/links/ysf");
+        }
+    }
+
+    #[test]
+    fn only_a_top_level_get_may_come_from_elsewhere() {
+        let site = ("sec-fetch-site", "same-site");
+        let cross = ("sec-fetch-site", "cross-site");
+        let nav = ("sec-fetch-mode", "navigate");
+        let doc = ("sec-fetch-dest", "document");
+        let evil = ("origin", "http://evil.example");
+        with(&[site, nav, doc], None, "GET", "/screen");
+        with(&[cross, nav, doc, evil], None, "GET", "/screen");
+        // Not a GET, not a navigation, or a frame: refused.
+        with(&[site, nav, doc], ORIGIN, "POST", "/screen");
+        with(&[site, nav, doc], ORIGIN, "HEAD", "/screen");
+        with(
+            &[site, ("sec-fetch-mode", "cors"), doc],
+            ORIGIN,
+            "GET",
+            "/screen",
+        );
+        with(
+            &[site, nav, ("sec-fetch-dest", "iframe")],
+            ORIGIN,
+            "GET",
+            "/screen",
+        );
+        with(&[site, nav], ORIGIN, "GET", "/screen");
+        // The exception never covers the Host check, the path or the deny list.
+        with(
+            &[("host", "evil.example"), cross, nav, doc],
+            HOST,
+            "GET",
+            "/screen",
+        );
+        with(&[cross, nav, doc], PATH, "GET", "/a//b");
+        with(&[cross, nav, doc], DENY, "GET", "/api/v1/auth/settings");
     }
 
     #[test]
@@ -369,7 +555,14 @@ mod tests {
 
     #[test]
     fn refusals_have_a_ferroscreen_body() {
-        for (r, want) in [(Refusal::Path, 400), (Refusal::Denied, 403)] {
+        use Refusal::{Denied, Host, Origin, Path, Peer};
+        for (r, want) in [
+            (Peer, 403),
+            (Host, 403),
+            (Origin, 403),
+            (Path, 400),
+            (Denied, 403),
+        ] {
             assert!(!r.message().contains(['"', '\\']), "{r:?}");
             let response = r.into_response();
             assert_eq!(response.status().as_u16(), want, "{r:?}");
