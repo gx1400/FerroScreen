@@ -39,7 +39,7 @@ Accepted, and said plainly:
 | Entry point | Main threats | Controls | Open |
 |---|---|---|---|
 | The proxy listener `127.0.0.1:7391` (#10) | B3 riding the key; B2 reaching refused routes with an encoded path; the key sent to the wrong server; request smuggling | FS-SR-3, 7 to 12 | not built; the loopback bind is on `main` |
-| The local API `/_ferroscreen/v1` (#11) | B2 or B3 darkening the screen for good, or reaching more than screen controls | FS-SR-8, 13, 14 | `info` is on `main` ([local-api.md](local-api.md)); `night`, `screen`, `backlight`, `events` and the wake after a screen-off (#19) are not built |
+| The local API `/_ferroscreen/v1` (#11) | B2 or B3 darkening the screen for good, or reaching more than screen controls | FS-SR-8, 13, 14 | `info`, `night`, `backlight` and `screen` (read it, turn it on) are on `main` ([local-api.md](local-api.md)). Turning the screen off is refused until the wake after a screen-off (#19) is built, so the page can't darken it for good. `events` is not built |
 | The helper-owned origin (#37 to #39, #26, #23, #24) | B2 starting a host action, reading the PIN, framing a confirmation page, re-pointing the screen | FS-SR-15 to 19 | not built; decision point 1 |
 | The key file and pairing (#24, #25) | B5 reading it; a leak into a log, a response or a URL; a hostile server answering the pairing | FS-SR-1 to 6 | reading and the mode check are on `main`; writing is not built |
 | The link to a remote hotspot (#3) | B4 reading the key on plain HTTP; a fake hotspot | FS-SR-3, 4; FerroSpot SR-19's source limit | decision point 2 |
