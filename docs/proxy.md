@@ -84,8 +84,10 @@ helper.
 - **An `https` upstream isn't reachable yet** and gets `502`. The key is never sent in the clear to a server that was
   configured as `https`. An upstream with a path is forwarded as described, but hasn't been tried against a FerroSpot
   set up that way.
-- **No `CONNECT` and no protocol upgrade** (`501`). Hop-by-hop headers are removed in both directions, and so is any
-  header that `Connection` names.
+- **No `CONNECT`, no `TRACE` and no protocol upgrade.** An ordinary `CONNECT host:port` has no path, so the gate
+  refuses it with `400`; `TRACE`, a request with `Upgrade` and any other `CONNECT` get `501`, before the key is read.
+  `TRACE` is refused because an upstream that echoes it would send the key back to the caller (FS-SR-2). Hop-by-hop
+  headers are removed in both directions, and so is any header that `Connection` names.
 - **Bodies are streamed, never collected**, in both directions, and the helper doesn't change their encoding. So the
   event stream (`text/event-stream`) arrives as FerroSpot sends it, and `Last-Event-ID` goes up like any other header.
 
@@ -131,9 +133,10 @@ The same JSON body as a refusal, with fixed text. Page loads get these too until
 
 | Answer | `error` | Meaning |
 |---|---|---|
+| `400` | `path_not_canonical` | From the gate: also an ordinary `CONNECT host:port`, which has no path |
 | `404` | `not_found` | A `/_ferroscreen` path the helper doesn't have |
 | `413` | `body_too_large` | The request body is over the bound |
-| `501` | `not_forwarded` | `CONNECT`, or a request with `Upgrade` |
+| `501` | `not_forwarded` | `TRACE`, a request with `Upgrade`, or a `CONNECT` the gate let through |
 | `502` | `upstream_https` | The upstream is `https` |
 | `502` | `upstream_unreachable` | The connection was refused or the name didn't resolve |
 | `502` | `upstream_bad_answer` | The answer wasn't HTTP, its headers were over the bound, or it tried to switch protocols |

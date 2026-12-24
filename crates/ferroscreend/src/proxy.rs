@@ -8,7 +8,8 @@
 //!   FS-SR-9).
 //! - One connection per request, to the configured host and port. Nothing
 //!   here follows a redirect: a `3xx` goes back as it is (FS-SR-3).
-//! - No `CONNECT`, no protocol upgrade, hop-by-hop headers removed both ways.
+//! - No `CONNECT`, no `TRACE`, no protocol upgrade, hop-by-hop headers
+//!   removed both ways.
 //! - Bodies are streamed, never collected, so the event stream passes through
 //!   as it arrives. Sizes, counts and times are bounded by [`Limits`]
 //!   (FS-SR-11).
@@ -216,7 +217,12 @@ impl Proxy {
         if path == LOCAL || path.strip_prefix(LOCAL).is_some_and(|p| p.starts_with('/')) {
             return Err(Failure::Local);
         }
-        if parts.method == Method::CONNECT || parts.headers.contains_key(header::UPGRADE) {
+        // TRACE too: an upstream that echoes it would hand the key back.
+        let method = &parts.method;
+        if *method == Method::CONNECT
+            || *method == Method::TRACE
+            || parts.headers.contains_key(header::UPGRADE)
+        {
             return Err(Failure::NotForwarded);
         }
         // Before the key is read: it never goes out in the clear to a server
@@ -247,7 +253,19 @@ impl Proxy {
         let source = self.key.clone();
         let key = tokio::task::spawn_blocking(move || source.load()).await;
         // An unusable key file counts as no key: the request goes anonymously.
-        if let Some(key) = key.ok().and_then(Result::ok).flatten() {
+        // The log line holds the reason, never the value.
+        let key = match key {
+            Ok(Ok(key)) => key,
+            Ok(Err(reason)) => {
+                tracing::debug!("screen key not sent: {reason}");
+                None
+            }
+            Err(_) => {
+                tracing::debug!("screen key not sent: the read failed");
+                None
+            }
+        };
+        if let Some(key) = key {
             let value = HeaderValue::from_str(&format!("Bearer {}", key.expose()));
             let mut value = value.map_err(|_| Failure::BadAnswer)?;
             value.set_sensitive(true);

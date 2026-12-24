@@ -215,6 +215,18 @@ async fn an_unpaired_screen_goes_anonymously_and_a_body_arrives() {
 }
 
 #[tokio::test]
+async fn a_key_file_that_becomes_unusable_sends_no_key() {
+    let (addr, _up, seen_by, dir) = rig().await;
+    let loose = std::fs::Permissions::from_mode(0o644);
+    let file = dir.path().join("key");
+    std::fs::set_permissions(file, loose).unwrap_or_else(|e| panic!("{e}"));
+    let answer = get(addr, "GET /screen", "").await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let sent = seen(&seen_by).join("");
+    assert!(sent.contains("get /screen ") && !sent.contains("authorization"));
+}
+
+#[tokio::test]
 async fn a_redirect_goes_back_and_is_never_followed() {
     let (addr, _up, seen_by, _dir) = rig().await;
     let answer = get(addr, "GET /redirect", "").await.to_ascii_lowercase();
@@ -251,8 +263,12 @@ async fn only_plain_requests_to_the_upstream_are_forwarded() {
     let (addr, _up, seen_by, _dir) = rig().await;
     let upgrade = "Upgrade: websocket\r\nConnection: upgrade\r\n";
     assert_error(&get(addr, "GET /ws", upgrade).await, 501, "not_forwarded");
+    // An upstream that echoes TRACE would hand the key back (FS-SR-2).
+    let trace = get(addr, "TRACE /api/v1/status", "").await;
+    assert_error(&trace, 501, "not_forwarded");
+    // An ordinary CONNECT has no path, so the gate refuses it first.
     let connect = get(addr, &format!("CONNECT {addr}"), "").await;
-    assert!(connect.starts_with("HTTP/1.1 4"), "{connect}");
+    assert_error(&connect, 400, "path_not_canonical");
     for local in ["/_ferroscreen", "/_ferroscreen/v1/info"] {
         assert_error(
             &get(addr, &format!("GET {local}"), "").await,
