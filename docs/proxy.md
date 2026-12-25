@@ -157,6 +157,24 @@ The same JSON body as a refusal, with fixed text. Page loads get these too until
 | `503` | `too_busy` | Too many requests or event streams are open |
 | `504` | `upstream_timeout` | Connecting or the answer's headers took too long |
 
+**Failure classes.** When the upstream itself is the problem, the answer also carries `X-FerroScreen-Failure` with
+one of the classes the fallback page tells apart ([#12](https://github.com/gx1400/FerroScreen/issues/12)). The page
+uses it to tell a failed retry from an answer. The helper removes the header from the upstream's own answers, so only
+the helper sets it.
+
+| Class | When | `error` |
+|---|---|---|
+| `network` | No route to the upstream (network or host unreachable), or its name didn't resolve while the screen has no address of its own | `upstream_unreachable` |
+| `refused` | The connection was refused | `upstream_unreachable` |
+| `timeout` | Connecting or the answer's headers took too long | `upstream_timeout` |
+| `dns` | The name didn't resolve, and the screen has an address | `upstream_unreachable` |
+| `tls` | The TLS handshake failed, the certificate included | `upstream_certificate`, `upstream_tls` |
+| `wrong` | Something answered, but not with HTTP the helper can use | `upstream_bad_answer` |
+
+The screen's own addresses are read from `/proc/net/fib_trie` and `/proc/net/if_inet6` (loopback and link-local ones
+left out). The other errors in the table above (`not_found`, `body_too_large`, `not_forwarded`, `too_busy`) are about
+the request, so they have no class.
+
 A failed request is logged with its method, path and `error`, never the query, a header or a body (FS-SR-12): at
 `warn` for a `5xx`, at `debug` otherwise. A failed TLS handshake adds one `warn` line with rustls's reason, cut to
 200 characters and without control characters, since it can quote the certificate.
