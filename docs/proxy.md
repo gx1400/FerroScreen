@@ -141,8 +141,8 @@ FerroSpot sends a heartbeat on the stream every 5 s. When the helper stops, open
 
 ### Errors
 
-The same JSON body as a refusal, with fixed text. Page loads get these too until the fallback page
-([#12](https://github.com/gx1400/FerroScreen/issues/12)) exists.
+The same JSON body as a refusal, with fixed text. A page load the upstream couldn't answer gets the
+[fallback page](#the-fallback-page) instead.
 
 | Answer | `error` | Meaning |
 |---|---|---|
@@ -178,3 +178,30 @@ the request, so they have no class.
 A failed request is logged with its method, path and `error`, never the query, a header or a body (FS-SR-12): at
 `warn` for a `5xx`, at `debug` otherwise. A failed TLS handshake adds one `warn` line with rustls's reason, cut to
 200 characters and without control characters, since it can quote the certificate.
+
+## The fallback page
+
+A top-level page load (`GET` or `HEAD` with `Sec-Fetch-Dest: document`, which a script can't set) that fails with a
+class gets **Can't reach the hotspot** instead of the JSON error, at the same status and URL
+([#12](https://github.com/gx1400/FerroScreen/issues/12), FS-FR-24). The code is `fallback.rs`; the page is one file,
+`fallback/page.html`, with its strings in `fallback/strings.en.json`. Its look and wording follow the issue's UI
+criteria.
+
+- **Nothing from the network.** Style and script are inline, and the CSP allows exactly those two by their SHA-256,
+  plus `connect-src 'self'` for the retry. No font, image or script is fetched (FS-NFR-11).
+- **Nothing from the upstream.** The page shows fixed text from the string table, chosen by class, and values the
+  helper holds itself: the configured `upstream`, the screen's addresses, `screen_name` (or the host name), the times
+  of the last answer and of the first failure, the number of failed tries, the version. They travel in a JSON block
+  with `<` and `>` escaped, and the script sets them as text, never as markup (FS-SR-12).
+- **Retry.** The page loads its own URL again through the helper after 2, 4, 8, 15 and 30 s, then every 30 s, with
+  ±10 % jitter and a 5 s limit on each try. **Try now** tries at once and starts the delays over. An answer without
+  `X-FerroScreen-Failure` means the upstream answered, and the page opens its URL again. The helper doesn't retry on
+  its own: the page's tries are the helper's tries.
+- **Times** show only while the clock is synchronised (systemd-timesyncd's `/run/systemd/timesync/synchronized`),
+  since a Pi has no clock of its own.
+- **Theme:** dark, or night while night mode is on ([local-api.md](local-api.md)). Light waits until the helper
+  knows FerroSpot's theme.
+- Strings follow FerroSpot's `en.json` layout: each key has an `@key` entry with its description for translators.
+
+`scripts/fallback-screenshots.mjs` renders the screenshots in `img/screenshots/unreachable-*` from the page the
+helper builds (`cargo run --example fallback_pages`) and runs axe-core on every class, theme and size.

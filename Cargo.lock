@@ -214,6 +214,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rcgen",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",
