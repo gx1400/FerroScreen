@@ -189,6 +189,23 @@ fn daemon_refuses_a_non_loopback_listen_address() {
 }
 
 #[test]
+fn daemon_refuses_to_start_with_a_key_others_can_read() {
+    let (d, cfg) = setup("listen = \"127.0.0.1:0\"\n");
+    let key = d.path().join("key");
+    chmod(&key, 0o640);
+    let out = run(&["--config", &cfg]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(&out.stderr);
+    let want = format!(
+        "the screen key can't be used: file {}: insecure: mode 0640, must be 0600",
+        key.display()
+    );
+    assert!(stderr.contains(&want), "{stderr}");
+    assert!(!stderr.contains("listening"), "{stderr}");
+    assert_no_key(&out);
+}
+
+#[test]
 fn daemon_serves_on_loopback_stops_on_sigterm_and_never_logs_the_key() {
     let (_d, cfg) = setup("listen = \"127.0.0.1:0\"\nscreen_name = \"Shack\"\n");
     // An upstream nothing listens on, so the forwarded request below fails.

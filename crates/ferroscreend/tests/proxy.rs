@@ -8,10 +8,10 @@
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use ferroscreend::key::KeySource;
+use ferroscreend::key::{self, KeySource, ScreenKey};
 use ferroscreend::local_api::LocalApi;
 use ferroscreend::proxy::{Limits, Proxy};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
@@ -22,6 +22,47 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
 const KEY: &str = "fsk_proxy_test_key_91c2e7";
+/// The key a re-pair stores, mid-test.
+const NEW_KEY: &str = "fsk_proxy_repaired_key_4be05d";
+
+/// Everything the helper logs while this suite runs, at TRACE, from every
+/// test: no line may ever hold a key (FS-SR-2, #25).
+fn log() -> &'static Mutex<Vec<u8>> {
+    static LOG: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+    LOG.get_or_init(|| {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&log);
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
+            .with_ansi(false)
+            .with_writer(move || Capture(Arc::clone(&sink)))
+            .try_init();
+        log
+    })
+}
+
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        log.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn assert_no_key_logged() -> String {
+    let log = log().lock().unwrap_or_else(PoisonError::into_inner);
+    let log = String::from_utf8_lossy(&log).into_owned();
+    for key in [KEY, NEW_KEY] {
+        assert!(!log.contains(key), "a key is in the log: {log}");
+    }
+    log
+}
 const OK: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: session=abc\r\n\
                   Set-Cookie2: old=1\r\nConnection: close, X-Hop\r\nX-Hop: 1\r\nKeep-Alive: timeout=5\r\n\
                   X-Kept: yes\r\nContent-Length: 5\r\n\r\nhello";
@@ -205,7 +246,11 @@ async fn proxy_with(
     paired: bool,
     limits: Limits,
 ) -> (SocketAddr, tempfile::TempDir) {
+    log();
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    // Private, as the installer makes the key's directory (FS-SR-1).
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|e| panic!("{e}"));
     let file = dir.path().join("key");
     if paired {
         let mode = std::fs::Permissions::from_mode(0o600);
@@ -262,7 +307,10 @@ async fn open(addr: SocketAddr, line: &str, extra: &str, until: &str) -> (TcpStr
     };
     let in_time = tokio::time::timeout(Duration::from_secs(10), reading).await;
     assert!(in_time.is_ok(), "{line}: no answer in time");
-    assert!(!got.contains(KEY), "{line}: the key is in the answer");
+    for key in [KEY, NEW_KEY] {
+        assert!(!got.contains(key), "{line}: the key is in the answer");
+    }
+    assert_no_key_logged();
     (s, got)
 }
 
@@ -351,6 +399,42 @@ async fn a_key_file_that_becomes_unusable_sends_no_key() {
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     let sent = seen(&seen_by).join("");
     assert!(sent.contains("get /screen ") && !sent.contains("authorization"));
+}
+
+#[tokio::test]
+async fn a_re_pair_applies_without_a_restart_and_info_never_holds_a_key() {
+    let (addr, _up, seen_by, dir) = rig().await;
+    let file = dir.path().join("key");
+    let _ = get(addr, "GET /one", "").await;
+    let repaired = ScreenKey::parse(NEW_KEY).ok().flatten();
+    let repaired = repaired.unwrap_or_else(|| panic!("not a key"));
+    assert_eq!(key::store(&file, &repaired), Ok(()));
+    let _ = get(addr, "GET /two", "").await;
+    assert_eq!(key::remove(&file), Ok(()));
+    let _ = get(addr, "GET /three", "").await;
+    let info = get(addr, "GET /_ferroscreen/v1/info", "").await;
+    assert!(info.starts_with("HTTP/1.1 200"), "{info}");
+
+    let sent = seen(&seen_by);
+    let bearer = |k: &str| format!("authorization: bearer {k}");
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(sent[0].starts_with("get /one ") && sent[0].contains(&bearer(KEY)));
+    assert!(sent[1].starts_with("get /two ") && sent[1].contains(&bearer(NEW_KEY)));
+    assert!(sent[2].starts_with("get /three ") && !sent[2].contains("authorization"));
+}
+
+#[tokio::test]
+async fn the_suite_log_is_captured_at_trace() {
+    // The no-leak check in `open` is only worth something if the log holds
+    // the helper's lines: a request that fails is logged.
+    let (addr, _dir) = proxy("http://127.0.0.1:9", true, Limits::default()).await;
+    let answer = get(addr, "GET /api/v1/status?t=1", "").await;
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    let log = assert_no_key_logged();
+    assert!(
+        log.contains("not forwarded method=GET path=/api/v1/status"),
+        "{log}"
+    );
 }
 
 #[tokio::test]
