@@ -3,9 +3,9 @@
 //! else, browser credentials are stripped both ways, a redirect isn't
 //! followed, the event stream isn't buffered, every bound answers with an
 //! error, and an `https` upstream whose certificate isn't accepted is sent
-//! nothing (FS-SR-2, 3, 4, 9, 11). A failure of the upstream names its class
-//! for the fallback page, and never repeats what the upstream said (#12,
-//! FS-SR-12).
+//! nothing (FS-SR-2, 3, 4, 9, 11). A failure of the upstream names its class,
+//! a page load gets the fallback page, and neither repeats what the upstream
+//! said (#12, FS-SR-12).
 
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
@@ -727,27 +727,35 @@ async fn an_open_stream_doesnt_hold_up_a_stop() {
 }
 
 /// What a stub upstream says, so a test can check none of it reaches the
-/// browser in a failure (FS-SR-12).
+/// fallback page (FS-SR-12).
 const WORDS: &str = "upstream-words-7f3";
 const PAGE_LOAD: &str = "Sec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\n";
 
-/// A page load and a fetch of `path` both get the JSON error with `class`
-/// in the failure header, and nothing the upstream said.
-async fn assert_class(addr: SocketAddr, path: &str, status: u16, class: &str) {
-    for headers in [PAGE_LOAD, "Sec-Fetch-Dest: empty\r\n"] {
-        let answer = get(addr, &format!("GET {path}"), headers).await;
-        let lower = answer.to_ascii_lowercase();
-        assert!(
-            answer.starts_with(&format!("HTTP/1.1 {status} ")),
-            "{answer}"
-        );
-        let header = format!("x-ferroscreen-failure: {class}\r\n");
-        assert!(lower.contains(&header), "{class}: {answer}");
-        assert!(
-            !lower.contains(WORDS),
-            "{class}: upstream text in the answer"
-        );
-    }
+/// A page load of `path` gets the fallback page for `class`; the page's own
+/// retry, a plain fetch, gets the JSON error with the class in the header.
+/// The page's data block, lower case, comes back.
+async fn assert_page(addr: SocketAddr, path: &str, class: &str) -> String {
+    let page = get(addr, &format!("GET {path}"), PAGE_LOAD).await;
+    let page = page.to_ascii_lowercase();
+    let header = format!("x-ferroscreen-failure: {class}\r\n");
+    assert!(
+        page.contains("content-type: text/html; charset=utf-8"),
+        "{page}"
+    );
+    assert!(page.contains(&header), "{class}: {page}");
+    assert!(page.contains("content-security-policy: default-src 'none'"));
+    assert!(page.contains(&format!(r#"{{"class":"{class}""#)), "{page}");
+    assert!(!page.contains(WORDS), "{class}: upstream text on the page");
+    let fetch = get(addr, &format!("GET {path}"), "Sec-Fetch-Dest: empty\r\n").await;
+    let fetch = fetch.to_ascii_lowercase();
+    assert!(
+        fetch.contains("application/json") && fetch.contains(&header),
+        "{fetch}"
+    );
+    page.split(r#"id="page">"#)
+        .nth(1)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// A stub that answers every connection with `answer` and hangs up.
@@ -764,56 +772,73 @@ async fn raw_upstream(answer: &'static str) -> SocketAddr {
 }
 
 #[tokio::test]
-async fn a_refused_connection_is_class_refused() {
+async fn a_refused_connection_gets_the_page() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .unwrap_or_else(|e| panic!("{e}"));
     let (addr, _dir) = proxy(&format!("http://{closed}"), true, Limits::default()).await;
-    assert_class(addr, "/screen", 502, "refused").await;
+    let data = assert_page(addr, "/screen", "refused").await;
+    assert!(data.contains(r#""code":"connect: refused""#), "{data}");
+    assert!(data.contains(r#""lastcontact":null"#), "{data}");
 }
 
 #[tokio::test]
-async fn no_answer_in_time_is_class_timeout() {
+async fn a_timeout_gets_the_page_and_counts_the_tries() {
     let limits = Limits {
         headers: Duration::from_millis(300),
         ..Limits::default()
     };
     let (addr, _up, _seen, _dir) = bounded(limits).await;
-    assert_class(addr, "/hang", 504, "timeout").await;
+    assert!(
+        get(addr, "GET /screen", PAGE_LOAD)
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    let data = assert_page(addr, "/hang", "timeout").await;
+    // The answer before set the last contact; the page and the fetch are
+    // the first two failures.
+    assert!(!data.contains(r#""lastcontact":null"#), "{data}");
+    assert!(data.contains(r#""tries":1,"#), "{data}");
+    assert!(
+        assert_page(addr, "/hang", "timeout")
+            .await
+            .contains(r#""tries":3,"#)
+    );
 }
 
 #[tokio::test]
-async fn a_name_that_doesnt_resolve_is_class_dns() {
+async fn a_name_that_doesnt_resolve_gets_the_page() {
     let (addr, _dir) = proxy("http://ferrospot.invalid", true, Limits::default()).await;
-    assert_class(addr, "/screen", 502, "dns").await;
+    assert_page(addr, "/screen", "dns").await;
 }
 
 #[tokio::test]
-async fn no_route_is_class_network() {
+async fn no_route_gets_the_page() {
     // Linux refuses a TCP connection to the broadcast address with
     // "network unreachable", whatever the box's network.
     let (addr, _dir) = proxy("http://255.255.255.255:9", true, Limits::default()).await;
-    assert_class(addr, "/screen", 502, "network").await;
+    assert_page(addr, "/screen", "network").await;
 }
 
 #[tokio::test]
-async fn a_tls_failure_is_class_tls() {
+async fn a_tls_failure_gets_the_page() {
     let (ca, other) = (Ca::new(), Ca::new());
     let (up, _seen) = tls_upstream(ca.server(&["127.0.0.1"], false)).await;
     let pin = Some(other.file.path());
     let (addr, _dir) = proxy_with(&format!("https://{up}"), pin, true, Limits::default()).await;
-    assert_class(addr, "/screen", 502, "tls").await;
+    let data = assert_page(addr, "/screen", "tls").await;
+    assert!(data.contains("certificate not accepted"), "{data}");
     // Plain HTTP where https was configured: its words don't show either.
     let plain = raw_upstream("HTTP/1.1 400 upstream-words-7f3\r\n\r\nupstream-words-7f3").await;
     let (addr, _dir) = proxy_with(&format!("https://{plain}"), pin, true, Limits::default()).await;
-    assert_class(addr, "/screen", 502, "tls").await;
+    assert_page(addr, "/screen", "tls").await;
 }
 
 #[tokio::test]
-async fn something_that_isnt_ferrospot_is_class_wrong() {
+async fn something_that_isnt_ferrospot_gets_the_page() {
     let up = raw_upstream("SSH-2.0-upstream-words-7f3\r\n").await;
     let (addr, _dir) = proxy(&format!("http://{up}"), true, Limits::default()).await;
-    assert_class(addr, "/screen", 502, "wrong").await;
+    assert_page(addr, "/screen", "wrong").await;
 }
 
 #[tokio::test]
@@ -827,8 +852,8 @@ async fn the_upstream_cant_fake_a_failure_and_answers_pass_as_they_are() {
             .contains("x-ferroscreen-failure"),
         "{answer}"
     );
-    // A failure that isn't the upstream's has no class.
+    // A failure that isn't the upstream's stays the JSON error.
     let local = get(addr, "GET /_ferroscreen/nope", PAGE_LOAD).await;
-    assert!(local.starts_with("HTTP/1.1 404"), "{local}");
-    assert!(!local.to_ascii_lowercase().contains("x-ferroscreen-failure"));
+    assert!(local.starts_with("HTTP/1.1 404") && local.contains(r#""error":"not_found""#));
+    assert!(!local.contains("text/html"), "{local}");
 }

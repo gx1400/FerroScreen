@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="{{lang}}" dir="{{dir}}" data-theme="{{theme}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FerroScreen</title>
+<style>
+/* Role tokens by the same names and values as gx1400/FerroSpot
+ * web/src/tokens.css @ 8ac2ea1a. Deviations (#12 UI criteria): --target-screen
+ * (line 1), the --type-* sizes and --control-h (line 6), the night theme (line 3). */
+:root {
+  color-scheme: dark;
+  --page: light-dark(#f2f4f7, #0d0f12);
+  --surface: light-dark(#ffffff, #15181d);
+  --border: light-dark(#dde2e8, #262b33);
+  --border-control: light-dark(#7b8794, #6b7684);
+  --fg: light-dark(#161a1f, #e8eaed);
+  --muted: light-dark(#59636e, #9aa3ad);
+  --warn-fg: light-dark(#7d4e00, #f2cc60);
+  --warn-bg: light-dark(#fff8c5, #3a2d05);
+  --error-fg: light-dark(#a40e26, #ffa198);
+  --error-bg: light-dark(#ffebe9, #3c1218);
+  --accent-solid: light-dark(#0a58ca, #2f7de1);
+  --on-accent: light-dark(#ffffff, #0d0f12);
+  --focus: light-dark(#0a58ca, #8cc2ff);
+  --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace;
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --kiosk-space-sm: clamp(0.5rem, min(1.05cqi, 1.9cqb), 2.5rem);
+  --kiosk-space: clamp(1rem, min(2.1cqi, 3.8cqb), 5rem);
+  --kiosk-space-lg: clamp(1.5rem, min(3.1cqi, 5.6cqb), 7.5rem);
+  --radius-control: 0.5rem;
+  --motion: 160ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --leading-tight: 1.15;
+  --leading-snug: 1.3;
+  --leading-normal: 1.5;
+  --opacity-disabled: 0.45;
+  --target-screen: 3rem;
+  --type-title: clamp(1.5rem, min(5vw, 6.7vh), 6rem);
+  --type-body: clamp(1rem, min(3.1vw, 4.2vh), 3rem);
+  --type-small: clamp(0.875rem, min(2.5vw, 3.4vh), 2.25rem);
+  --control-h: clamp(var(--target-screen), min(7.8vw, 6.7vh), 6rem);
+  --ring: 3px;
+}
+:root[data-theme='light'] { color-scheme: light; }
+:root[data-theme='night'] {
+  --page: #0a0706;
+  --surface: #140e0b;
+  --fg: #e6b896;
+  --muted: #b48a6c;
+  --warn-fg: #ffb45c;
+  --error-fg: #ff8f7a;
+  --focus: #ff9a52;
+  --border-control: #8a644a;
+}
+@media (min-width: 1600px) { :root { --ring: 5px; } }
+* { box-sizing: border-box; }
+html { background: var(--page); color: var(--fg); font-family: var(--font-sans); }
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  font-size: var(--type-body);
+  line-height: var(--leading-snug);
+  font-variant-numeric: tabular-nums;
+}
+body[data-tone='warn'] { --tone: var(--warn-fg); }
+body[data-tone='error'] { --tone: var(--error-fg); }
+header {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--kiosk-space);
+  padding-block: var(--kiosk-space-sm);
+  padding-inline: var(--kiosk-space-lg);
+  color: var(--muted);
+  font-size: var(--type-small);
+}
+main {
+  flex: 1;
+  display: grid;
+  align-content: start;
+  gap: var(--kiosk-space-lg);
+  padding-block: var(--kiosk-space) var(--kiosk-space-lg);
+  padding-inline: var(--kiosk-space-lg);
+}
+@media (min-width: 720px) and (min-aspect-ratio: 7/5) {
+  main { grid-template-columns: 2fr 1fr; }
+  #facts { grid-column: 2; grid-row: 1 / span 2; }
+}
+.lead { display: grid; gap: var(--kiosk-space); align-content: start; }
+h1 {
+  display: flex;
+  align-items: center;
+  gap: 0.35em;
+  margin: 0;
+  color: var(--tone);
+  font-size: var(--type-title);
+  line-height: var(--leading-tight);
+}
+h1 svg { flex: none; width: 0.9em; height: 0.9em; }
+body[data-tone='warn'] .icon-error, body[data-tone='error'] .icon-warn { display: none; }
+p { margin: 0; }
+.retry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--kiosk-space-sm) var(--kiosk-space);
+  font-size: var(--type-small);
+}
+button {
+  min-width: var(--control-h);
+  min-height: var(--control-h);
+  padding-inline: 1em;
+  border: 2px solid var(--border-control);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: var(--type-small);
+  cursor: pointer;
+}
+.primary { border-color: var(--accent-solid); background: var(--accent-solid); color: var(--on-accent); }
+:root[data-theme='night'] .primary { border-color: var(--border-control); background: transparent; color: var(--fg); }
+button[aria-disabled='true'] { opacity: var(--opacity-disabled); cursor: default; }
+:focus-visible { outline: var(--ring) solid var(--focus); outline-offset: 2px; }
+dl { display: grid; align-content: start; gap: var(--space-1); margin: 0; font-size: var(--type-small); }
+dt { color: var(--muted); }
+dd { margin: 0 0 var(--kiosk-space-sm); overflow-wrap: anywhere; white-space: pre-line; }
+.mono { font-family: var(--font-mono); }
+#details { display: grid; gap: var(--kiosk-space-sm); margin-block-start: var(--kiosk-space); }
+#details[hidden] { display: none; }
+#facts-more { display: none; }
+@media (max-height: 400px) {
+  #facts { display: none; }
+  #facts-more { display: grid; }
+}
+.hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<header><span id="name"></span><time id="clock" hidden></time></header>
+<main id="main">
+  <div class="lead">
+    <h1>
+      <svg class="icon-warn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2 20.5h20L12 3Z"/><path d="M12 9.5v5M12 17.5v.5"/></svg>
+      <svg class="icon-error" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 7v6.5M12 16.5v.5"/></svg>
+      <span id="title-text"></span>
+    </h1>
+    <p id="reason"></p>
+    <p id="next"></p>
+    <div class="retry"><span id="countdown"></span><button id="try" class="primary" type="button" aria-disabled="false"></button></div>
+    <p id="status" class="hidden" role="status"></p>
+  </div>
+  <dl id="facts"></dl>
+  <div>
+    <button id="more" type="button" aria-expanded="false" aria-controls="details"></button>
+    <div id="details" hidden><dl id="facts-more"></dl><dl id="detail-list"></dl></div>
+  </div>
+</main>
+<script type="application/json" id="strings">{{strings}}</script>
+<script type="application/json" id="page">{{page}}</script>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const S = JSON.parse($('strings').textContent);
+const P = JSON.parse($('page').textContent);
+const lang = document.documentElement.lang;
+const plural = new Intl.PluralRules(lang);
+const number = new Intl.NumberFormat(lang);
+const clock = new Intl.DateTimeFormat(lang, { hour: 'numeric', minute: '2-digit' });
+const dated = new Intl.DateTimeFormat(lang, { dateStyle: 'medium', timeStyle: 'short' });
+const WARN = ['network', 'refused', 'timeout'];
+// Seconds to the next try (UI criteria line 13), then every 30 s.
+const DELAYS = [2, 4, 8, 15, 30];
+let klass = P.class;
+let tries = P.tries;
+let step = 0;
+let due = 0;
+let timer = 0;
+let busy = false;
+
+// The two ICU forms the table uses: {name}, and {n, plural, ...} with #.
+function t(key, values = {}) {
+  const icu = /\{(\w+), plural,((?:\s*=?\w+\s*\{[^{}]*\})+)\s*\}|\{(\w+)\}/g;
+  return (S[key] ?? key).replace(icu, (_, n, forms, name) => {
+    if (name) return String(values[name] ?? '');
+    const pick = {};
+    for (const [, k, v] of forms.matchAll(/(=?\w+)\s*\{([^{}]*)\}/g)) pick[k] = v;
+    const form = pick[`=${values[n]}`] ?? pick[plural.select(values[n])] ?? pick.other ?? '';
+    return form.replaceAll('#', number.format(values[n]));
+  });
+}
+
+function when(ms) {
+  if (!P.synced || ms == null) return t('fallback.fact.timeUnknown');
+  const d = new Date(ms);
+  return d.toDateString() === new Date().toDateString() ? clock.format(d) : dated.format(d);
+}
+
+function list(dl, rows) {
+  dl.replaceChildren();
+  for (const [label, value, mono] of rows) {
+    const dt = document.createElement('dt');
+    const dd = document.createElement('dd');
+    dt.textContent = label;
+    dd.textContent = value;
+    if (mono) dd.className = 'mono';
+    dl.append(dt, dd);
+  }
+}
+
+function render() {
+  document.title = t('fallback.docTitle');
+  document.body.dataset.tone = WARN.includes(klass) ? 'warn' : 'error';
+  $('title-text').textContent = t('fallback.title');
+  $('reason').textContent = t(`fallback.reason.${klass}`);
+  $('next').textContent = t(`fallback.next.${klass}`);
+  const contact = P.lastContact == null ? t('fallback.fact.lastContactNever') : when(P.lastContact);
+  const facts = [
+    [t('fallback.fact.address'), P.upstream, true],
+    [t('fallback.fact.lastContact'), contact],
+    [t('fallback.fact.screen'), P.addresses[0] ?? t('fallback.fact.screenNone'), P.addresses.length > 0],
+  ];
+  list($('facts'), facts);
+  list($('facts-more'), facts);
+  list($('detail-list'), [
+    [t('fallback.detail.error'), P.code ? `${klass} · ${P.code}` : klass, true],
+    [t('fallback.detail.failingSince'), when(P.failingSince)],
+    [t('fallback.detail.tries'), number.format(tries)],
+    [t('fallback.detail.addresses'), P.addresses.join('\n') || t('fallback.fact.screenNone'), true],
+    [t('fallback.detail.version'), P.version, true],
+  ]);
+}
+
+// Only state changes are announced, never the countdown (line 26).
+function say(text) {
+  $('status').textContent = text;
+}
+
+function schedule() {
+  const wait = DELAYS[Math.min(step, DELAYS.length - 1)] * 1000;
+  step += 1;
+  due = Date.now() + wait * (0.9 + Math.random() * 0.2);
+  tick();
+}
+
+function tick() {
+  clearTimeout(timer);
+  const left = due - Date.now();
+  if (left <= 0) {
+    attempt();
+    return;
+  }
+  $('countdown').textContent = t('fallback.retry.in', { seconds: Math.ceil(left / 1000) });
+  timer = setTimeout(tick, left % 1000 || 1000);
+}
+
+// One try: the same path again, through the helper. Its answer says either
+// why it failed (the header) or that the upstream answered.
+async function attempt() {
+  if (busy) return;
+  clearTimeout(timer);
+  busy = true;
+  $('try').setAttribute('aria-disabled', 'true');
+  $('countdown').textContent = t('fallback.retry.now');
+  say(t('fallback.retry.now'));
+  const stop = new AbortController();
+  const limit = setTimeout(() => stop.abort(), 5000);
+  let failed = 'timeout';
+  try {
+    const answer = await fetch(location.href, { cache: 'no-store', redirect: 'manual', signal: stop.signal });
+    failed = answer.headers.get('x-ferroscreen-failure');
+    answer.body?.cancel();
+  } catch {
+    // Nothing within the limit, or the helper itself didn't answer.
+  }
+  clearTimeout(limit);
+  if (!failed) {
+    $('countdown').textContent = t('fallback.back');
+    say(t('fallback.back'));
+    setTimeout(() => location.replace(location.href), 400);
+    return;
+  }
+  busy = false;
+  tries += 1;
+  $('try').setAttribute('aria-disabled', 'false');
+  say('');
+  if (failed !== klass && S[`fallback.reason.${failed}`]) {
+    klass = failed;
+    P.code = '';
+    say(t(`fallback.reason.${klass}`));
+  }
+  render();
+  schedule();
+}
+
+function toggle(open) {
+  $('more').setAttribute('aria-expanded', String(open));
+  $('details').hidden = !open;
+}
+
+// Once a minute: the clock, and the content moved by up to 8 px against
+// burn-in, as a jump (line 7).
+function minute() {
+  $('clock').hidden = !P.synced;
+  if (P.synced) $('clock').textContent = clock.format(new Date());
+  setTimeout(() => {
+    const px = () => `${Math.round(Math.random() * 16 - 8)}px`;
+    $('main').style.translate = `${px()} ${px()}`;
+    minute();
+  }, 60000 - (Date.now() % 60000));
+}
+
+$('try').addEventListener('click', () => {
+  if (busy) return;
+  step = 0;
+  attempt();
+});
+$('more').addEventListener('click', () => toggle($('details').hidden));
+// Arrows move like Tab, for keypads and rotary encoders (line 24).
+document.addEventListener('keydown', (e) => {
+  const move = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
+  if (move) {
+    const controls = [...document.querySelectorAll('button')].filter((b) => b.checkVisibility());
+    const at = controls.indexOf(document.activeElement);
+    const n = controls.length;
+    controls[at < 0 ? 0 : (at + move + n) % n]?.focus();
+    e.preventDefault();
+  } else if (e.key === 'Escape' && !$('details').hidden) {
+    toggle(false);
+    $('more').focus();
+  }
+});
+
+$('name').textContent = P.screenName;
+$('try').textContent = t('fallback.tryNow');
+$('more').textContent = t('fallback.details');
+render();
+minute();
+schedule();
+$('try').focus();
+</script>
+</body>
+</html>

@@ -17,11 +17,12 @@
 //!   (FS-SR-11).
 //! - An error is a fixed `FerroScreen` body, and a log line holds the method,
 //!   the path and the reason only (FS-SR-12). A failure of the upstream also
-//!   names its class ([`crate::fallback`], #12).
+//!   names its class, and a page load gets the fallback page instead
+//!   ([`crate::fallback`], #12).
 
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -37,9 +38,10 @@ use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::fallback::{self, Class};
+use crate::fallback::{self, Class, Health, Page};
 use crate::gate;
 use crate::key::KeySource;
+use crate::local_api::LocalApi;
 use crate::tls::{self, Trust};
 
 /// The helper's own pages and API (#11). Never forwarded.
@@ -163,6 +165,21 @@ impl Failure {
         })
     }
 
+    /// The low-level reason, for the page's Details. Fixed text.
+    #[must_use]
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Refused => "connect: refused",
+            Self::NoRoute => "connect: no route",
+            Self::NoName => "dns: name not found",
+            Self::Timeout => "connect: timed out",
+            Self::Certificate => "tls: certificate not accepted",
+            Self::Tls => "tls: handshake failed",
+            Self::BadAnswer => "http: not an answer FerroScreen can use",
+            Self::Local | Self::NotForwarded | Self::TooLarge | Self::Busy => self.parts().1,
+        }
+    }
+
     /// The status, the body's `error` field and its message. All fixed text:
     /// nothing from the request or the upstream is echoed.
     #[must_use]
@@ -220,7 +237,10 @@ impl Upstream {
 /// The forwarding state shared by every request.
 #[derive(Debug)]
 pub struct Proxy {
+    /// The configured URL, for the fallback page.
+    url: String,
     upstream: Upstream,
+    health: Mutex<Health>,
     /// For an `https` upstream. Without usable roots nothing is sent.
     tls: Option<Result<Trust, String>>,
     key: KeySource,
@@ -241,7 +261,9 @@ impl Proxy {
         limits: Limits,
     ) -> Arc<Self> {
         Arc::new(Self {
+            url: upstream.to_owned(),
             upstream: Upstream::parse(upstream),
+            health: Mutex::default(),
             tls: Trust::for_upstream(upstream, ca_file),
             key,
             limits,
@@ -253,6 +275,13 @@ impl Proxy {
     #[must_use]
     pub fn limits(&self) -> &Limits {
         &self.limits
+    }
+
+    /// Applies `change` to the upstream's health and returns the result.
+    fn health(&self, change: impl FnOnce(&mut Health)) -> Health {
+        let mut health = self.health.lock().unwrap_or_else(PoisonError::into_inner);
+        change(&mut health);
+        *health
     }
 
     /// What an `https` upstream is checked against, or why it can't be.
@@ -538,13 +567,26 @@ fn strip_request(headers: &mut HeaderMap) {
     }
 }
 
+/// What [`forward`] needs: the proxy, and the local state the fallback page
+/// shows (screen name, night).
+#[derive(Debug, Clone)]
+pub struct Forward {
+    pub proxy: Arc<Proxy>,
+    pub local: LocalApi,
+}
+
 /// The handler behind the gate for everything that isn't the helper's own.
-/// A failure of the upstream carries its class in a header (#12).
-pub async fn forward(State(proxy): State<Arc<Proxy>>, request: Request) -> Response {
+/// A page load the upstream couldn't answer gets the fallback page (#12);
+/// any other request the JSON error, with the page's class in a header.
+pub async fn forward(State(f): State<Forward>, request: Request) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().replace(char::is_control, "");
-    let failure = match proxy.call(request).await {
-        Ok(response) => return response,
+    let page_load = fallback::is_page_load(&method, request.headers());
+    let failure = match f.proxy.call(request).await {
+        Ok(response) => {
+            f.proxy.health(Health::answered);
+            return response;
+        }
         Err(failure) => failure,
     };
     let (status, code, message) = failure.parts();
@@ -555,13 +597,20 @@ pub async fn forward(State(proxy): State<Arc<Proxy>>, request: Request) -> Respo
     } else {
         tracing::debug!("{msg}");
     }
-    let mut response = gate::error_response(status, code, message);
-    if let Some(class) = failure.class() {
-        let class = HeaderValue::from_static(class.key());
-        response
-            .headers_mut()
-            .insert(fallback::FAILURE_HEADER, class);
-    }
+    let Some(class) = failure.class() else {
+        return gate::error_response(status, code, message);
+    };
+    let health = f.proxy.health(Health::failed);
+    let mut response = if page_load {
+        let page = Page::new(class, failure.detail(), &f.proxy.url, health, &f.local);
+        fallback::response(status, &page.render(&fallback::Locale::EN))
+    } else {
+        gate::error_response(status, code, message)
+    };
+    let class = HeaderValue::from_static(class.key());
+    response
+        .headers_mut()
+        .insert(fallback::FAILURE_HEADER, class);
     response
 }
 
@@ -580,9 +629,11 @@ mod tests {
         ] {
             assert_eq!(connect_failure(&kind.into()), want, "{kind:?}");
         }
-        // Only the upstream's failures have a class.
+        // Only the upstream's failures get the page, each with a fixed code.
         assert_eq!(Failure::Busy.class(), None);
-        assert_eq!(Failure::Certificate.class(), Some(Class::Tls));
+        assert_eq!(Failure::Busy.detail(), "too_busy");
+        assert_eq!(Failure::Tls.class(), Some(Class::Tls));
+        assert_eq!(Failure::Tls.detail(), "tls: handshake failed");
     }
 
     #[test]
