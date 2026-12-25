@@ -6,6 +6,7 @@
 pub mod config;
 pub mod conn;
 pub mod display;
+pub mod fallback;
 pub mod gate;
 pub mod key;
 pub mod local_api;

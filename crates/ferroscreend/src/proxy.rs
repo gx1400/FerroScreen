@@ -16,7 +16,8 @@
 //!   as it arrives. Sizes, counts and times are bounded by [`Limits`]
 //!   (FS-SR-11).
 //! - An error is a fixed `FerroScreen` body, and a log line holds the method,
-//!   the path and the reason only (FS-SR-12).
+//!   the path and the reason only (FS-SR-12). A failure of the upstream also
+//!   names its class ([`crate::fallback`], #12).
 
 use std::io;
 use std::path::Path;
@@ -36,6 +37,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout, timeout_at};
 
+use crate::fallback::{self, Class};
 use crate::gate;
 use crate::key::KeySource;
 use crate::tls::{self, Trust};
@@ -72,8 +74,9 @@ const NOT_SENT_UP: [&str; 7] = [
     "expect",
 ];
 
-/// Response headers that never reach the browser.
-const NOT_SENT_DOWN: [&str; 2] = ["set-cookie", "set-cookie2"];
+/// Response headers that never reach the browser. The last is the helper's
+/// own: the fallback page reads it to tell a failure from an answer.
+const NOT_SENT_DOWN: [&str; 3] = ["set-cookie", "set-cookie2", fallback::FAILURE_HEADER];
 
 /// The bounds on what the page can hold open or queue (FS-SR-11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,12 +137,32 @@ pub enum Failure {
     Busy,
     Certificate,
     Tls,
-    Unreachable,
+    /// The connection was refused.
+    Refused,
+    /// No route to the upstream: the screen has no network.
+    NoRoute,
+    /// The upstream's name didn't resolve.
+    NoName,
     Timeout,
     BadAnswer,
 }
 
 impl Failure {
+    /// The fallback page's class for a failure of the upstream, or `None`
+    /// when the request itself was the problem.
+    #[must_use]
+    pub fn class(self) -> Option<Class> {
+        Some(match self {
+            Self::Refused => Class::Refused,
+            Self::NoRoute => Class::Network,
+            Self::NoName => Class::Dns,
+            Self::Timeout => Class::Timeout,
+            Self::Certificate | Self::Tls => Class::Tls,
+            Self::BadAnswer => Class::Wrong,
+            Self::Local | Self::NotForwarded | Self::TooLarge | Self::Busy => return None,
+        })
+    }
+
     /// The status, the body's `error` field and its message. All fixed text:
     /// nothing from the request or the upstream is echoed.
     #[must_use]
@@ -154,7 +177,7 @@ impl Failure {
             Self::Timeout => (S::GATEWAY_TIMEOUT, "upstream_timeout", "FerroSpot took too long to answer."),
             Self::Certificate => (S::BAD_GATEWAY, "upstream_certificate", "FerroSpot's certificate wasn't accepted."),
             Self::Tls => (S::BAD_GATEWAY, "upstream_tls", "A secure connection to FerroSpot couldn't be set up."),
-            Self::Unreachable => (S::BAD_GATEWAY, "upstream_unreachable", "FerroScreen can't reach FerroSpot."),
+            Self::Refused | Self::NoRoute | Self::NoName => (S::BAD_GATEWAY, "upstream_unreachable", "FerroScreen can't reach FerroSpot."),
             Self::BadAnswer => (S::BAD_GATEWAY, "upstream_bad_answer", "FerroSpot's answer couldn't be passed on."),
         };
         parts
@@ -277,7 +300,7 @@ impl Proxy {
         let mut headers = parts.headers;
         strip_request(&mut headers);
         let host = HeaderValue::from_str(&self.upstream.authority);
-        headers.insert(header::HOST, host.map_err(|_| Failure::Unreachable)?);
+        headers.insert(header::HOST, host.map_err(|_| Failure::BadAnswer)?);
         let source = self.key.clone();
         let key = tokio::task::spawn_blocking(move || source.load()).await;
         // An unusable key file counts as no key: the request goes anonymously.
@@ -342,10 +365,9 @@ impl Proxy {
     /// else.
     async fn send(&self, request: Outgoing) -> Result<Answer, Failure> {
         let deadline = Instant::now() + self.limits.connect;
-        let connecting = TcpStream::connect(&self.upstream.connect);
+        let connecting = connect(&self.upstream.connect);
         let stream = timeout_at(deadline, connecting).await;
-        let stream = stream.map_err(|_| Failure::Timeout)?;
-        let stream = stream.map_err(|_| Failure::Unreachable)?;
+        let stream = stream.map_err(|_| Failure::Timeout)??;
         let _ = stream.set_nodelay(true);
         match &self.tls {
             None => self.exchange(stream, request).await,
@@ -382,6 +404,40 @@ impl Proxy {
             }
         };
         sent.map_err(failure)
+    }
+}
+
+/// Resolves `host:port` and connects to the first address that takes it.
+/// Why it failed is kept apart for the fallback page: a name that doesn't
+/// resolve, a refusal, or no route.
+async fn connect(target: &str) -> Result<TcpStream, Failure> {
+    let Ok(addrs) = tokio::net::lookup_host(target).await else {
+        // Without an address of its own the screen can't resolve anything:
+        // that is the network, not the name.
+        let offline = fallback::addresses().is_empty();
+        return Err(if offline {
+            Failure::NoRoute
+        } else {
+            Failure::NoName
+        });
+    };
+    let mut failure = Failure::NoName;
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => failure = connect_failure(&e),
+        }
+    }
+    Err(failure)
+}
+
+fn connect_failure(error: &io::Error) -> Failure {
+    use io::ErrorKind as K;
+    match error.kind() {
+        K::NetworkUnreachable | K::HostUnreachable | K::NetworkDown | K::AddrNotAvailable => {
+            Failure::NoRoute
+        }
+        _ => Failure::Refused,
     }
 }
 
@@ -483,28 +539,51 @@ fn strip_request(headers: &mut HeaderMap) {
 }
 
 /// The handler behind the gate for everything that isn't the helper's own.
+/// A failure of the upstream carries its class in a header (#12).
 pub async fn forward(State(proxy): State<Arc<Proxy>>, request: Request) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().replace(char::is_control, "");
-    match proxy.call(request).await {
-        Ok(response) => response,
-        Err(failure) => {
-            let (status, code, message) = failure.parts();
-            // Method, path and reason: no query, header or body (FS-SR-12).
-            let msg = format!("not forwarded method={method} path={path} reason={code}");
-            if status.is_server_error() {
-                tracing::warn!("{msg}");
-            } else {
-                tracing::debug!("{msg}");
-            }
-            gate::error_response(status, code, message)
-        }
+    let failure = match proxy.call(request).await {
+        Ok(response) => return response,
+        Err(failure) => failure,
+    };
+    let (status, code, message) = failure.parts();
+    // Method, path and reason: no query, header or body (FS-SR-12).
+    let msg = format!("not forwarded method={method} path={path} reason={code}");
+    if status.is_server_error() {
+        tracing::warn!("{msg}");
+    } else {
+        tracing::debug!("{msg}");
     }
+    let mut response = gate::error_response(status, code, message);
+    if let Some(class) = failure.class() {
+        let class = HeaderValue::from_static(class.key());
+        response
+            .headers_mut()
+            .insert(fallback::FAILURE_HEADER, class);
+    }
+    response
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_errors_are_told_apart() {
+        use io::ErrorKind as K;
+        for (kind, want) in [
+            (K::NetworkUnreachable, Failure::NoRoute),
+            (K::HostUnreachable, Failure::NoRoute),
+            (K::ConnectionRefused, Failure::Refused),
+            (K::ConnectionReset, Failure::Refused),
+        ] {
+            assert_eq!(connect_failure(&kind.into()), want, "{kind:?}");
+        }
+        // Only the upstream's failures have a class.
+        assert_eq!(Failure::Busy.class(), None);
+        assert_eq!(Failure::Certificate.class(), Some(Class::Tls));
+    }
 
     #[test]
     fn the_upstream_url_is_taken_apart() {
