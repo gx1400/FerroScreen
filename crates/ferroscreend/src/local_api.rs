@@ -205,6 +205,18 @@ impl LocalApi {
         self.0.own
     }
 
+    /// The configured `screen_name`, for the helper's own pages.
+    #[must_use]
+    pub fn screen_name(&self) -> Option<&str> {
+        self.0.screen_name.as_deref()
+    }
+
+    /// Whether night mode is on, for the helper's own pages.
+    #[must_use]
+    pub fn night_active(&self) -> bool {
+        self.live().night == NightMode::On
+    }
+
     /// For pairing (#24), when a key is stored or removed.
     pub fn set_paired(&self, paired: bool) {
         self.update(|live| live.paired = paired);

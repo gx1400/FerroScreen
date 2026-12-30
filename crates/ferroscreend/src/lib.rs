@@ -192,10 +192,14 @@ pub async fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
 /// gate is forwarded to the upstream.
 pub fn router(local: LocalApi, proxy: Arc<Proxy>) -> Router {
     let own = local.own();
+    let forward = proxy::Forward {
+        proxy,
+        local: local.clone(),
+    };
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .fallback(proxy::forward)
-        .with_state(proxy)
+        .with_state(forward)
         .merge(local_api::routes(local))
         .layer(axum::middleware::from_fn_with_state(own, gate::layer))
 }
