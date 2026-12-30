@@ -59,7 +59,7 @@ SSE stream and a scoped key (decision 1).
 | Local API `/_ferroscreen/v1` | Brightness, screen on/off, night mode and helper events for the page | `crates/ferroscreend` | Built (#11, [local-api.md](local-api.md)); screen off waits for #19 |
 | Display backends | sysfs backlight, or `wlopm` for HDMI | `display.rs`, `udev/` | On `main` (#18). Blanking and wake: #19. Night mode: #20 |
 | Own stream subscription | Wakes the screen on a call; reloads a dead page | `crates/ferroscreend` | To build (#13) |
-| Built-in pages | "Can't reach FerroSpot" and "This screen was unpaired" | `crates/ferroscreend` | To build (#12) |
+| Built-in pages | "Can't reach FerroSpot" and "This screen was unpaired" | `crates/ferroscreend` | Failure classes built (`fallback.rs`, [proxy.md](proxy.md#errors)); the pages to build (#12) |
 | Helper-owned origin | Host actions, Wi-Fi, PIN keypad, pairing, the FerroSpot address | `crates/ferroscreend` | To build (#37, #38, #39, #26, #24, #23) |
 | Installer | Puts the files in place, adds and removes the privileged pieces (decision 9) | `install/` | To build (#17) |
 
