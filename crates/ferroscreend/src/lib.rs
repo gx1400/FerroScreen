@@ -245,8 +245,12 @@ pub async fn run(
     host: &DisplayHost,
 ) -> io::Result<()> {
     let (source, state) = KeySource::select(&config.key_file, credentials_dir).describe();
-    let paired = state == Ok("ok");
-    let state = state.map_or_else(|e| e, str::to_owned);
+    // A key others can read, or one that can't be read, stops the start
+    // (FS-SR-1); `--check-config` in `ExecStartPre` says the same.
+    let state = state.map_err(|why| {
+        io::Error::other(format!("the screen key can't be used: {source}: {why}"))
+    })?;
+    let paired = state == "ok";
     let msg = format!(
         "config loaded upstream={} key_source=\"{source}\" key={state}",
         config.upstream

@@ -21,6 +21,9 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+# Wipes every copy of the screen key this crate holds (FS-SR-2). Already in
+# the tree through rustls.
+zeroize = "1.9.2"
 
 [dev-dependencies]
 # Certificates for the TLS stub upstream, made in each test.
