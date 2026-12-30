@@ -50,7 +50,7 @@
   "fallback.details": "Details",
   "@fallback.details": { "description": "Button that shows or hides the technical details." },
   "fallback.detail.error": "Error",
-  "@fallback.detail.error": { "description": "Label in Details: the kind of failure and its technical code." },
+  "@fallback.detail.error": { "description": "Label in Details: the failure's technical code." },
   "fallback.detail.failingSince": "Failing since",
   "@fallback.detail.failingSince": { "description": "Label in Details: when the failures started." },
   "fallback.detail.tries": "Tries",

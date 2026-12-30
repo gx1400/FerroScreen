@@ -48,6 +48,15 @@ async function open(file, [width, height], retries, bypassCSP = false) {
   await context.route(`${ORIGIN}/**`, (route) => {
     if (route.request().resourceType() === 'document') {
       route.fulfill({ status: 502, headers: { ...headers, 'x-ferroscreen-failure': klass }, body: html });
+    } else if (retries === 'busy') {
+      // The helper's own error with no class.
+      route.fulfill({
+        status: 503,
+        headers: { 'content-type': 'application/json' },
+        body: '{"source":"ferroscreen","error":"too_busy","message":"FerroScreen has too many requests open."}',
+      });
+    } else if (retries === 'up') {
+      route.fulfill({ status: 200, headers: { 'content-type': 'text/html' }, body: '<p>FerroSpot</p>' });
     } else if (retries === 'fail') {
       route.fulfill({
         status: 502,
@@ -57,10 +66,11 @@ async function open(file, [width, height], retries, bypassCSP = false) {
     } // 'hang': never answered.
   });
   const page = await context.newPage();
-  // The page itself comes with a 502, which Chromium reports; anything else
-  // (a CSP report, a script error) fails the run.
+  // The page itself comes with a 502 (and a busy retry with a 503), which
+  // Chromium reports; anything else (a CSP report, a script error) fails
+  // the run.
   page.on('console', (m) => {
-    if (m.type() === 'error' && !m.text().includes('status of 502')) {
+    if (m.type() === 'error' && !/status of 50[23]/.test(m.text())) {
       failed = true;
       console.log(`${file}: ${m.text()}`);
     }
@@ -91,6 +101,47 @@ for (const [file, size, retries, keys, name] of SHOTS) {
   console.log(`${name}: ${JSON.stringify(m)}`);
   if (m.overflowX) failed = true;
   await page.screenshot({ path: join(out, `${name}.png`) });
+  await context.close();
+}
+
+// Line 7: the burn-in shift a minute after load, with Math.random at both
+// ends, must not make the page scroll. 800×480 and 1920×1080 fit without
+// scrolling with Details closed; the other two may scroll down, never across.
+let shifts = 0;
+for (const size of SIZES) {
+  for (const random of [0, 0.9999]) {
+    const { context, page } = await open('unreachable-refused-dark', size, 'fail');
+    await page.evaluate((r) => { Math.random = () => r; }, random);
+    await context.clock.runFor(60_000);
+    const m = await page.evaluate(measure);
+    // What moved, so a shift that never ran can't pass.
+    const moved = await page.evaluate(() => [document.querySelector('main'), ...document.querySelectorAll('main > *')]
+      .map((e) => e.style.translate).filter(Boolean));
+    const fits = size[0] === 800 || size[0] === 1920;
+    const bad = m.overflowX || (fits && m.overflowY) || moved.length === 0;
+    console.log(`burn-in ${size.join('x')} random=${random}: moved=${JSON.stringify(moved)} overflowX=${m.overflowX} overflowY=${m.overflowY}${bad ? ' FAIL' : ''}`);
+    if (bad) failed = true;
+    shifts += 1;
+    await context.close();
+  }
+}
+console.log(`burn-in: ${shifts} runs`);
+
+// Line 12: only the upstream answering opens the screen. The helper's own
+// error without a class keeps the page and its countdown.
+for (const [retries, leaves] of [['busy', false], ['up', true]]) {
+  const { context, page } = await open('unreachable-refused-dark', [800, 480], retries);
+  let tries = 0;
+  page.on('request', (r) => { if (r.resourceType() === 'fetch') tries += 1; });
+  await page.evaluate(() => { window.stayed = true; });
+  await context.clock.runFor(3_000);
+  await page.waitForTimeout(300);
+  await context.clock.runFor(1_000);
+  await page.waitForTimeout(300);
+  const left = await page.evaluate(() => window.stayed !== true);
+  const bad = tries === 0 || left !== leaves;
+  console.log(`retry ${retries}: tries=${tries} left the page=${left}${bad ? ' FAIL' : ''}`);
+  if (bad) failed = true;
   await context.close();
 }
 

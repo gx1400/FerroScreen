@@ -231,7 +231,7 @@ function render() {
   list($('facts'), facts);
   list($('facts-more'), facts);
   list($('detail-list'), [
-    [t('fallback.detail.error'), P.code ? `${klass} · ${P.code}` : klass, true],
+    [t('fallback.detail.error'), P.code || klass, true],
     [t('fallback.detail.failingSince'), when(P.failingSince)],
     [t('fallback.detail.tries'), number.format(tries)],
     [t('fallback.detail.addresses'), P.addresses.join('\n') || t('fallback.fact.screenNone'), true],
@@ -262,6 +262,17 @@ function tick() {
   timer = setTimeout(tick, left % 1000 || 1000);
 }
 
+// The helper's own JSON error without a class (too busy, a refusal) isn't
+// the upstream answering: loading it would leave the kiosk on raw JSON.
+async function own(answer) {
+  if (answer.ok || !(answer.headers.get('content-type') ?? '').startsWith('application/json')) return false;
+  try {
+    return (await answer.json()).source === 'ferroscreen';
+  } catch {
+    return false;
+  }
+}
+
 // One try: the same path again, through the helper. Its answer says either
 // why it failed (the header) or that the upstream answered.
 async function attempt() {
@@ -277,7 +288,8 @@ async function attempt() {
   try {
     const answer = await fetch(location.href, { cache: 'no-store', redirect: 'manual', signal: stop.signal });
     failed = answer.headers.get('x-ferroscreen-failure');
-    answer.body?.cancel();
+    if (!failed && (await own(answer))) failed = klass;
+    if (!answer.bodyUsed) answer.body?.cancel();
   } catch {
     // Nothing within the limit, or the helper itself didn't answer.
   }
@@ -301,19 +313,24 @@ async function attempt() {
   schedule();
 }
 
+// Opened Details is brought into view: it holds nothing focusable, so a
+// keypad or encoder couldn't scroll to its last rows otherwise.
 function toggle(open) {
   $('more').setAttribute('aria-expanded', String(open));
   $('details').hidden = !open;
+  if (open) $('details').scrollIntoView({ block: 'nearest' });
 }
 
-// Once a minute: the clock, and the content moved by up to 8 px against
-// burn-in, as a jump (line 7).
+// Once a minute: the clock, and the content moved against burn-in, as a
+// jump (line 7). Up to 5 px on each axis keeps it within 8 px in all, and
+// inside main's padding, so the page never gains a scrollbar.
 function minute() {
   $('clock').hidden = !P.synced;
   if (P.synced) $('clock').textContent = clock.format(new Date());
   setTimeout(() => {
-    const px = () => `${Math.round(Math.random() * 16 - 8)}px`;
-    $('main').style.translate = `${px()} ${px()}`;
+    const px = () => `${Math.round(Math.random() * 10 - 5)}px`;
+    const shift = `${px()} ${px()}`;
+    for (const part of $('main').children) part.style.translate = shift;
     minute();
   }, 60000 - (Date.now() % 60000));
 }

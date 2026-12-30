@@ -362,10 +362,20 @@ mod tests {
 
     #[test]
     fn the_csp_holds_the_hashes_of_the_inline_style_and_script() {
-        let script = inline(PAGE, "<script>", "</script>");
+        // From the page as rendered, so a placeholder that ever lands inside
+        // the style or script (and changes its hash) fails here.
+        let html = page().render(&Locale::EN);
+        let script = inline(&html, "<script>", "</script>");
+        let style = inline(&html, "<style>", "</style>");
         assert!(script.contains("use strict"), "the page's own script");
+        assert!(style.contains(":root"), "the page's own style");
         assert!(
             CSP.contains(&format!("script-src '{}'", hash(script))),
+            "{}",
+            *CSP
+        );
+        assert!(
+            CSP.contains(&format!("style-src '{}'", hash(style))),
             "{}",
             *CSP
         );
