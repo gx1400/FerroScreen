@@ -104,8 +104,10 @@ Nothing FerroSpot would accept (FS-SR-2, FS-SR-9).
 | Up | `Authorization`, `Proxy-Authorization`, `Cookie`; `Forwarded`, `X-Forwarded-*`, `X-Real-IP`; `Origin`; `Expect` | `Host`: the upstream's own; `Authorization: Bearer <key>` when there is a key |
 | Down | `Set-Cookie`, `Set-Cookie2` | nothing |
 
-- The key is read for each request, so a screen paired later needs no restart. With no key, or one that can't be used
-  (see [config.md](config.md#the-screen-key)), the request goes without `Authorization`.
+- The key is read again whenever its file changes (one `stat` per request), so a screen paired later needs no restart.
+  With no key, or one that can't be used (see [config.md](config.md#the-screen-key)), the request goes without
+  `Authorization`. The helper's copies of the key, and of the `Bearer` text built from it, are zeroized when dropped;
+  the copy hyper keeps in the outgoing header (marked sensitive) is not.
 - `Origin` names the helper's listener, which FerroSpot would refuse as another site's. The gate has already checked
   it. `Sec-Fetch-*` go up unchanged.
 - FerroSpot believes the forwarding headers when they come from a trusted proxy, so the page doesn't get to send

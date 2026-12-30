@@ -40,7 +40,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::fallback::{self, Class, Health, Page};
 use crate::gate;
-use crate::key::KeySource;
+use crate::key::{KeyCache, KeySource};
 use crate::local_api::LocalApi;
 use crate::tls::{self, Trust};
 
@@ -243,7 +243,7 @@ pub struct Proxy {
     health: Mutex<Health>,
     /// For an `https` upstream. Without usable roots nothing is sent.
     tls: Option<Result<Trust, String>>,
-    key: KeySource,
+    key: Arc<KeyCache>,
     limits: Limits,
     in_flight: Arc<Semaphore>,
     streams: Arc<Semaphore>,
@@ -251,8 +251,8 @@ pub struct Proxy {
 
 impl Proxy {
     /// `upstream` is the config's validated URL, and `ca_file` its pinned
-    /// CA, read here once. The key is read from `key` for each request, so
-    /// a screen paired later (#24) needs no restart.
+    /// CA, read here once. The key is read from `key` again whenever the
+    /// file changes, so a screen paired later (#24) needs no restart.
     #[must_use]
     pub fn new(
         upstream: &str,
@@ -265,7 +265,7 @@ impl Proxy {
             upstream: Upstream::parse(upstream),
             health: Mutex::default(),
             tls: Trust::for_upstream(upstream, ca_file),
-            key,
+            key: Arc::new(KeyCache::new(key)),
             limits,
             in_flight: Arc::new(Semaphore::new(limits.in_flight)),
             streams: Arc::new(Semaphore::new(limits.streams)),
@@ -330,8 +330,8 @@ impl Proxy {
         strip_request(&mut headers);
         let host = HeaderValue::from_str(&self.upstream.authority);
         headers.insert(header::HOST, host.map_err(|_| Failure::BadAnswer)?);
-        let source = self.key.clone();
-        let key = tokio::task::spawn_blocking(move || source.load()).await;
+        let cache = Arc::clone(&self.key);
+        let key = tokio::task::spawn_blocking(move || cache.current()).await;
         // An unusable key file counts as no key: the request goes anonymously.
         // The log line holds the reason, never the value.
         let key = match key {
@@ -346,7 +346,9 @@ impl Proxy {
             }
         };
         if let Some(key) = key {
-            let value = HeaderValue::from_str(&format!("Bearer {}", key.expose()));
+            // Zeroized here; hyper's copy in the header isn't (docs/proxy.md).
+            let bearer = zeroize::Zeroizing::new(format!("Bearer {}", key.expose()));
+            let value = HeaderValue::from_str(&bearer);
             let mut value = value.map_err(|_| Failure::BadAnswer)?;
             value.set_sensitive(true);
             headers.insert(header::AUTHORIZATION, value);

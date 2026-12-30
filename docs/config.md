@@ -105,6 +105,17 @@ or other permission makes `--check-config` report it as `insecure` and the key u
 held to this, since systemd writes it read-only for the service. An empty or relative `$CREDENTIALS_DIRECTORY` is
 ignored.
 
+A key that can't be used (`insecure`, `unreadable` or `malformed`) also stops the daemon at start, with a log line
+naming the file and the reason, for example
+`the screen key can't be used: file /var/lib/ferroscreen/key: insecure: mode 0644, must be 0600`. A missing key
+doesn't: the screen starts unpaired. If the file becomes unusable while the helper runs, requests go without a key
+until it is fixed.
+
+The helper reads the key again whenever the file changes (a new inode, size, time or mode), so a re-pair applies
+without a restart. Pairing (#24) writes it atomically: a temp file created 0600 in the same directory, fsynced, renamed
+over `key_file`, then the directory fsynced. That directory must be one only the `ferroscreen` user can enter (mode
+0700); a write into any other directory is refused. The key in the helper's memory is wiped when it is dropped.
+
 ## Checking the config
 
 ```console
