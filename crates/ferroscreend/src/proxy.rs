@@ -143,6 +143,7 @@ pub enum Failure {
     NoRoute,
     /// The upstream's name didn't resolve.
     NoName,
+    /// No answer in time, or the upstream's host didn't answer at all.
     Timeout,
     BadAnswer,
 }
@@ -414,33 +415,50 @@ impl Proxy {
 /// resolve, a refusal, or no route.
 async fn connect(target: &str) -> Result<TcpStream, Failure> {
     let Ok(addrs) = tokio::net::lookup_host(target).await else {
-        // Without an address of its own the screen can't resolve anything:
-        // that is the network, not the name.
-        let offline = fallback::addresses().is_empty();
-        return Err(if offline {
-            Failure::NoRoute
-        } else {
-            Failure::NoName
-        });
+        return Err(unresolved(fallback::addresses().is_empty()));
     };
     let mut failure = Failure::NoName;
     for addr in addrs {
         match TcpStream::connect(addr).await {
             Ok(stream) => return Ok(stream),
-            Err(e) => failure = connect_failure(&e),
+            Err(e) => failure = more_specific(failure, connect_failure(&e)),
         }
     }
     Err(failure)
 }
 
+/// A name that didn't resolve. Without an address of its own the screen
+/// can't resolve anything: that is the network, not the name.
+fn unresolved(offline: bool) -> Failure {
+    if offline {
+        Failure::NoRoute
+    } else {
+        Failure::NoName
+    }
+}
+
+/// Why one address didn't take the connection. A host that doesn't answer
+/// on the screen's own subnet (no ARP reply) gives "host unreachable": the
+/// screen's network is fine, so that is the upstream not answering.
 fn connect_failure(error: &io::Error) -> Failure {
     use io::ErrorKind as K;
     match error.kind() {
-        K::NetworkUnreachable | K::HostUnreachable | K::NetworkDown | K::AddrNotAvailable => {
-            Failure::NoRoute
-        }
+        K::HostUnreachable | K::TimedOut => Failure::Timeout,
+        K::NetworkUnreachable | K::NetworkDown | K::AddrNotAvailable => Failure::NoRoute,
         _ => Failure::Refused,
     }
+}
+
+/// Of two addresses' failures, the one that says most about the upstream:
+/// a refusal (something is there) over no answer over no route.
+fn more_specific(a: Failure, b: Failure) -> Failure {
+    let rank = |f| match f {
+        Failure::Refused => 3,
+        Failure::Timeout => 2,
+        Failure::NoRoute => 1,
+        _ => 0,
+    };
+    if rank(b) > rank(a) { b } else { a }
 }
 
 /// Why the handshake failed. The log line holds rustls's reason, which can
@@ -576,15 +594,46 @@ mod tests {
         use io::ErrorKind as K;
         for (kind, want) in [
             (K::NetworkUnreachable, Failure::NoRoute),
-            (K::HostUnreachable, Failure::NoRoute),
+            (K::NetworkDown, Failure::NoRoute),
+            (K::HostUnreachable, Failure::Timeout),
+            (K::TimedOut, Failure::Timeout),
             (K::ConnectionRefused, Failure::Refused),
             (K::ConnectionReset, Failure::Refused),
         ] {
             assert_eq!(connect_failure(&kind.into()), want, "{kind:?}");
         }
+        // A powered-off hotspot on the screen's subnet isn't the network.
+        let down = connect_failure(&K::HostUnreachable.into());
+        assert_eq!(down.class(), Some(Class::Timeout));
         // Only the upstream's failures have a class.
         assert_eq!(Failure::Busy.class(), None);
         assert_eq!(Failure::Certificate.class(), Some(Class::Tls));
+    }
+
+    #[test]
+    fn the_most_specific_failure_across_addresses_wins() {
+        use Failure::{NoName, NoRoute, Refused, Timeout};
+        for (first, then, want) in [
+            (Refused, NoRoute, Refused),
+            (NoRoute, Refused, Refused),
+            (Refused, Timeout, Refused),
+            (Timeout, Refused, Refused),
+            (Timeout, NoRoute, Timeout),
+            (NoRoute, Timeout, Timeout),
+        ] {
+            let got = [first, then].into_iter().fold(NoName, more_specific);
+            assert_eq!(got, want, "{first:?} then {then:?}");
+        }
+        // The first failure replaces the "no address" start.
+        assert_eq!(more_specific(NoName, NoRoute), NoRoute);
+    }
+
+    #[test]
+    fn an_unresolved_name_is_the_network_only_when_the_screen_is_offline() {
+        assert_eq!(unresolved(true), Failure::NoRoute);
+        assert_eq!(unresolved(true).class(), Some(Class::Network));
+        assert_eq!(unresolved(false), Failure::NoName);
+        assert_eq!(unresolved(false).class(), Some(Class::Dns));
     }
 
     #[test]

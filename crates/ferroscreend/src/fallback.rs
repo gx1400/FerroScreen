@@ -61,7 +61,7 @@ fn local_v4(trie: &str) -> Vec<IpAddr> {
         if let Ok(ip) = line.trim().parse::<Ipv4Addr>() {
             last = Some(ip);
         } else if line.contains("/32 host LOCAL")
-            && let Some(ip) = last.filter(|ip| !ip.is_loopback())
+            && let Some(ip) = last.filter(|ip| !ip.is_loopback() && !ip.is_link_local())
             && !found.contains(&IpAddr::V4(ip))
         {
             found.push(IpAddr::V4(ip));
@@ -97,15 +97,21 @@ mod tests {
         let trie = "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 0.0.0.0\n        /0 universe UNICAST\n\
                     Local:\n     |-- 10.0.0.5\n        /32 host LOCAL\n     |-- 127.0.0.1\n\
                     \x20       /32 host LOCAL\n     |-- 10.0.0.255\n        /32 link BROADCAST\n\
-                    \x20    |-- 10.0.0.5\n        /32 host LOCAL\n";
+                    \x20    |-- 10.0.0.5\n        /32 host LOCAL\n     |-- 169.254.7.9\n\
+                    \x20       /32 host LOCAL\n";
         assert_eq!(local_v4(trie), [IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))]);
         let v6 = "00000000000000000000000000000001 01 80 10 80 lo\n\
                   fe800000000000000000000000000001 02 40 20 80 eth0\n\
                   20010db8000000000000000000000002 02 40 00 00 eth0\nbad line\n";
         let want: IpAddr = "2001:db8::2".parse().unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(global_v6(v6), [want]);
-        // Whatever the box: never a loopback address.
-        assert!(addresses().iter().all(|ip| !ip.is_loopback()));
+        // Whatever the box: never a loopback or IPv4 link-local address.
+        let v4_link_local = |ip: &IpAddr| matches!(ip, IpAddr::V4(v4) if v4.is_link_local());
+        assert!(
+            addresses()
+                .iter()
+                .all(|ip| !ip.is_loopback() && !v4_link_local(ip))
+        );
     }
 
     #[test]

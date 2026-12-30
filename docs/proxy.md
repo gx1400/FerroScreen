@@ -102,7 +102,7 @@ Nothing FerroSpot would accept (FS-SR-2, FS-SR-9).
 | Direction | Removed | Set by the helper |
 |---|---|---|
 | Up | `Authorization`, `Proxy-Authorization`, `Cookie`; `Forwarded`, `X-Forwarded-*`, `X-Real-IP`; `Origin`; `Expect` | `Host`: the upstream's own; `Authorization: Bearer <key>` when there is a key |
-| Down | `Set-Cookie`, `Set-Cookie2` | nothing |
+| Down | `Set-Cookie`, `Set-Cookie2`; `X-FerroScreen-Failure` | nothing |
 
 - The key is read again whenever its file changes (one `stat` per request), so a screen paired later needs no restart.
   With no key, or one that can't be used (see [config.md](config.md#the-screen-key)), the request goes without
@@ -154,10 +154,10 @@ The same JSON body as a refusal, with fixed text. Page loads get these too until
 | `501` | `not_forwarded` | `TRACE`, a request with `Upgrade`, or a `CONNECT` the gate let through |
 | `502` | `upstream_certificate` | An `https` upstream's certificate wasn't accepted: unknown CA, another host's, expired or not yet valid |
 | `502` | `upstream_tls` | The TLS handshake failed for another reason (for example plain HTTP on that port), or the CA file can't be used |
-| `502` | `upstream_unreachable` | The connection was refused or the name didn't resolve |
+| `502` | `upstream_unreachable` | The connection was refused, the name didn't resolve, or there was no route |
 | `502` | `upstream_bad_answer` | The answer wasn't HTTP, its headers were over the bound, or it tried to switch protocols |
 | `503` | `too_busy` | Too many requests or event streams are open |
-| `504` | `upstream_timeout` | Connecting or the answer's headers took too long |
+| `504` | `upstream_timeout` | Connecting or the answer's headers took too long, or the upstream's host didn't answer (host unreachable) |
 
 **Failure classes.** When the upstream itself is the problem, the answer also carries `X-FerroScreen-Failure` with
 one of the classes the fallback page tells apart ([#12](https://github.com/gx1400/FerroScreen/issues/12)). The page
@@ -166,9 +166,9 @@ the helper sets it.
 
 | Class | When | `error` |
 |---|---|---|
-| `network` | No route to the upstream (network or host unreachable), or its name didn't resolve while the screen has no address of its own | `upstream_unreachable` |
+| `network` | No route to the upstream (network unreachable), or its name didn't resolve while the screen has no address of its own (loopback and IPv4 link-local don't count) | `upstream_unreachable` |
 | `refused` | The connection was refused | `upstream_unreachable` |
-| `timeout` | Connecting or the answer's headers took too long | `upstream_timeout` |
+| `timeout` | Connecting or the answer's headers took too long, or the upstream's host didn't answer (host unreachable: a hotspot that is off, on the screen's own subnet) | `upstream_timeout` |
 | `dns` | The name didn't resolve, and the screen has an address | `upstream_unreachable` |
 | `tls` | The TLS handshake failed, the certificate included | `upstream_certificate`, `upstream_tls` |
 | `wrong` | Something answered, but not with HTTP the helper can use | `upstream_bad_answer` |
